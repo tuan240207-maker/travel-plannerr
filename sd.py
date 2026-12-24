@@ -121,7 +121,7 @@ DESTINATIONS = {
          "Hồ Na Hang - Lâm Bình","Ruộng bậc thang Hoàng Su Phì","Thác Bản Ba","Suối khoáng nóng Mỹ Lâm","Khu di tích Quốc gia đặc biệt Tân Trào",
         "Quảng Trường Thành Phố Tuyên Quang"],
         ["Thắng cố", "Mèn mén", "Cháo ấu tẩu", "Thịt trâu gác bếp",
-         "Bánh tam giác mạch","Thịt trâu gác bếp","Cơm lam Bắc Mê","Gỏi cá bỗng sông Lô","Xôi ngũ sắc",
+         "Bánh tam giác mạch","Cơm lam Bắc Mê","Gỏi cá bỗng sông Lô","Xôi ngũ sắc",
         "Bánh trứng kiến","Cá suối nướng Na Hang"],
         ["Lễ hội hoa tam giác mạch", "Chợ phiên Đồng Văn", "Chợ tình Khâu Vai",
          "Chèo thuyền hồ Na Hang"],
