@@ -183,39 +183,239 @@ DESTINATIONS = {
     ],
 ),
 
-    "Tuyên Quang": _d(
-        BAC, ["Hà Giang", "Đồng Văn", "Mã Pí Lèng", "Na Hang"],
-        ["Cao nguyên đá Đồng Văn", "Đèo Mã Pí Lèng", "Cột cờ Lũng Cú",
-         "Dinh thự họ Vương", "Cổng trời Quản Bạ", "Khu di tích Tân Trào",
-         "Hồ Na Hang - Lâm Bình"],
-        ["Thắng cố", "Mèn mén", "Cháo ấu tẩu", "Thịt trâu gác bếp",
-         "Bánh tam giác mạch"],
-        ["Lễ hội hoa tam giác mạch", "Chợ phiên Đồng Văn", "Chợ tình Khâu Vai",
-         "Chèo thuyền hồ Na Hang"],
-        ["Panhou Village Resort", "Homestay Thôn Tha (Quản Bạ)",
-         "Homestay Mèo Vạc"],
-    ),
-    "Lào Cai": _d(
-        BAC, ["Yên Bái", "Sa Pa", "Sapa", "Mù Cang Chải", "Y Tý"],
-        ["Fansipan", "Bản Cát Cát", "Thác Bạc", "Nhà thờ đá Sa Pa",
-         "Bản Tả Van", "Ruộng bậc thang Mù Cang Chải", "Đèo Khau Phạ",
-         "Hồ Thác Bà"],
-        ["Thắng cố", "Lợn cắp nách", "Cá hồi Sa Pa", "Rượu táo mèo",
-         "Xôi ngũ sắc", "Cốm Tú Lệ"],
-        ["Cáp treo Fansipan", "Trekking bản làng", "Chợ tình Sa Pa",
-         "Chợ đêm Sa Pa", "Quảng trường Sa Pa"],
-        ["Hotel de la Coupole - MGallery", "Victoria Sapa Resort & Spa",
-         "Topas Ecolodge", "Pao's Sapa Leisure Hotel"],
-    ),
-    "Thái Nguyên": _d(
-        BAC, ["Bắc Kạn", "Ba Bể", "Hồ Núi Cốc"],
-        ["Hồ Ba Bể", "Hồ Núi Cốc", "Bảo tàng Văn hóa các dân tộc Việt Nam",
-         "Đồi chè Tân Cương", "Thác Đầu Đẳng", "An toàn khu ATK Định Hóa"],
-        ["Chè Thái Nguyên", "Bánh chưng Bờ Đậu", "Cá suối nướng Ba Bể",
-         "Cơm lam"],
-        ["Khu du lịch hồ Núi Cốc", "Chèo thuyền hồ Ba Bể", "Hái chè và thưởng trà"],
-        ["Homestay Pác Ngòi (Ba Bể)", "Khu nghỉ dưỡng ven hồ Núi Cốc"],
-    ),
+    
+"Tuyên Quang": _d(
+    BAC,
+    [
+        # Khu vực Hà Giang cũ
+        "Đồng Văn",
+        "Mèo Vạc",
+        "Quản Bạ",
+        "Yên Minh",
+        "Bắc Mê",
+        "Hoàng Su Phì",
+        "Xín Mần",
+        "Vị Xuyên",
+        "Bắc Quang",
+
+        # Khu vực Tuyên Quang cũ
+        "Na Hang",
+        "Lâm Bình",
+        "Chiêm Hóa",
+        "Sơn Dương",
+        "Tân Trào",
+        "Hàm Yên",
+        "Trung tâm Tuyên Quang",
+    ],
+    [
+        # Hà Giang cũ
+        "Cao nguyên đá Đồng Văn",
+        "Đèo Mã Pí Lèng",
+        "Sông Nho Quế",
+        "Cột cờ Lũng Cú",
+        "Dinh thự họ Vương",
+        "Cổng trời Quản Bạ",
+        "Phố cổ Đồng Văn",
+        "Thung lũng Sủng Là",
+        "Ruộng bậc thang Hoàng Su Phì",
+        "Thác Tiên - Đèo Gió",
+        "Làng văn hóa Lô Lô Chải",
+
+        # Tuyên Quang cũ
+        "Khu di tích lịch sử Tân Trào",
+        "Hồ Na Hang - Lâm Bình",
+        "Thác Mơ Na Hang",
+        "Thác Bản Ba",
+        "Suối khoáng nóng Mỹ Lâm",
+        "Quảng trường Nguyễn Tất Thành",
+        "Thành nhà Mạc",
+        "Khu bảo tồn thiên nhiên Na Hang",
+    ],
+    [
+        # Hà Giang cũ
+        "Thắng cố",
+        "Mèn mén",
+        "Cháo ấu tẩu",
+        "Thịt trâu gác bếp",
+        "Bánh tam giác mạch",
+        "Thắng dền",
+        "Phở chua Hà Giang",
+        "Cơm lam Bắc Mê",
+        "Lạp xưởng gác bếp",
+        "Rượu ngô Đồng Văn",
+
+        # Tuyên Quang cũ
+        "Gỏi cá bỗng sông Lô",
+        "Cá suối nướng Na Hang",
+        "Bánh gai Chiêm Hóa",
+        "Cam sành Hàm Yên",
+        "Thịt lợn đen vùng cao",
+        "Xôi ngũ sắc",
+        "Bánh trứng kiến",
+    ],
+    [
+        # Hà Giang cũ
+        "Lễ hội hoa tam giác mạch",
+        "Chợ phiên Đồng Văn",
+        "Chợ tình Khâu Vai",
+        "Chèo thuyền sông Nho Quế",
+        "Tham quan làng văn hóa Lô Lô Chải",
+        "Săn mây tại Yên Minh",
+        "Khám phá phố cổ Đồng Văn",
+        "Tham quan ruộng bậc thang Hoàng Su Phì",
+
+        # Tuyên Quang cũ
+        "Chèo thuyền hồ Na Hang",
+        "Tham quan di tích Tân Trào",
+        "Tắm suối khoáng nóng Mỹ Lâm",
+        "Khám phá thác Bản Ba",
+        "Tham quan thác Mơ Na Hang",
+        "Trải nghiệm du lịch cộng đồng Lâm Bình",
+        "Tham quan Quảng trường Nguyễn Tất Thành",
+    ],
+    [
+        # Homestay và lưu trú Hà Giang cũ
+        "Panhou Retreat",
+        "Homestay Thôn Tha",
+        "Homestay Lô Lô Chải",
+        "Homestay phố cổ Đồng Văn",
+        "Homestay Mèo Vạc",
+        "H'Mong Village Resort",
+
+        # Tuyên Quang cũ
+        "Muong Thanh Grand Tuyen Quang",
+        "Royal Palace Hotel Tuyen Quang",
+        "Homestay Na Hang",
+        "Homestay Lâm Bình",
+        "Homestay Tân Trào",
+        "Suối khoáng Mỹ Lâm",
+    ],
+),
+
+    
+"Lào Cai": _d(
+    BAC,
+    [
+        "Sa Pa", "Y Tý", "Bắc Hà", "Bát Xát",
+        "Mường Khương", "Bảo Yên", "Văn Bàn",
+        "Mù Cang Chải", "Tú Lệ", "Nghĩa Lộ",
+        "Mường Lò", "Suối Giàng", "Trạm Tấu",
+        "Trạm Tấu", "Văn Chấn", "Lục Yên",
+        "Yên Bình", "Hồ Thác Bà"
+    ],
+    [
+        "Fansipan", "Bản Cát Cát", "Thác Bạc",
+        "Nhà thờ đá Sa Pa", "Bản Tả Van",
+        "Thung lũng Mường Hoa", "Bản Lao Chải",
+        "Bản Tả Phìn", "Đèo Ô Quy Hồ",
+        "Cổng trời Ô Quy Hồ", "Chợ phiên Bắc Hà",
+        "Dinh thự Hoàng A Tưởng", "Y Tý",
+        "Ruộng bậc thang Mù Cang Chải",
+        "Đồi mâm xôi La Pán Tẩn", "Đèo Khau Phạ",
+        "Thung lũng Tú Lệ", "Hồ Thác Bà",
+        "Suối Giàng", "Cánh đồng Mường Lò",
+        "Suối khoáng nóng Trạm Tấu",
+        "Thác Háng Tề Chơ", "Hồ Chóp Dù",
+        "Bản Ngòi Tu"
+    ],
+    [
+        "Thắng cố", "Lợn cắp nách", "Cá hồi Sa Pa",
+        "Cá tầm Sa Pa", "Rượu táo mèo",
+        "Xôi ngũ sắc", "Thịt trâu gác bếp",
+        "Cốm Tú Lệ", "Nếp Tú Lệ",
+        "Bánh chưng đen Mường Lò",
+        "Chè Shan tuyết Suối Giàng",
+        "Lạp xưởng gác bếp", "Mèn mén",
+        "Gà đen Sa Pa", "Cá nướng hồ Thác Bà"
+    ],
+    [
+        "Cáp treo Fansipan", "Trekking bản làng",
+        "Tham quan bản Cát Cát",
+        "Khám phá thung lũng Mường Hoa",
+        "Chợ tình Sa Pa", "Chợ đêm Sa Pa",
+        "Tham quan quảng trường Sa Pa",
+        "Săn mây Y Tý", "Khám phá chợ phiên Bắc Hà",
+        "Ngắm ruộng bậc thang Mù Cang Chải",
+        "Chụp ảnh đồi mâm xôi La Pán Tẩn",
+        "Khám phá đèo Khau Phạ",
+        "Trải nghiệm văn hóa Mường Lò",
+        "Tham quan đồi chè Suối Giàng",
+        "Du thuyền hồ Thác Bà",
+        "Trải nghiệm tắm suối khoáng Trạm Tấu"
+    ],
+    [
+        "Hotel de la Coupole - MGallery",
+        "Victoria Sapa Resort & Spa",
+        "Topas Ecolodge",
+        "Pao's Sapa Leisure Hotel",
+        "Silk Path Grand Sapa Resort & Spa",
+        "KK Sapa Hotel",
+        "Sapa Jade Hill Resort & Spa",
+        "Amazing Hotel Sapa",
+        "Muong Thanh Grand Lao Cai Hotel",
+        "Homestay Y Tý",
+        "Homestay Bắc Hà",
+        "Le Champ Tú Lệ Resort Hot Spring & Spa",
+        "Muong Thanh Luxury Nghia Lo Hotel",
+        "Homestay Mù Cang Chải",
+        "Homestay Suối Giàng",
+        "Homestay hồ Thác Bà"
+    ],
+),
+
+   
+"Thái Nguyên": _d(
+    BAC,
+    [
+        "Trung tâm Thái Nguyên", "Định Hóa", "Đại Từ",
+        "Tân Cương", "Phú Lương", "Ba Bể", "Chợ Đồn",
+        "Na Rì", "Ngân Sơn", "Pác Nặm", "Bạch Thông",
+        "Chợ Mới", "Vườn quốc gia Ba Bể"
+    ],
+    [
+        "Hồ Ba Bể", "Hồ Núi Cốc",
+        "Bảo tàng Văn hóa các dân tộc Việt Nam",
+        "Đồi chè Tân Cương", "Thác Đầu Đẳng",
+        "An toàn khu ATK Định Hóa",
+        "Động Puông", "Ao Tiên Ba Bể",
+        "Đền An Mạ", "Thác Nà Đăng",
+        "Khu di tích lịch sử Nà Tu",
+        "Hang Phượng Hoàng", "Suối Mỏ Gà",
+        "Động Hua Mạ", "Thác Bạc Bản Vàng"
+    ],
+    [
+        "Chè Thái Nguyên", "Bánh chưng Bờ Đậu",
+        "Cá suối nướng Ba Bể", "Cơm lam",
+        "Khâu nhục Bắc Kạn", "Lạp xưởng hun khói",
+        "Miến dong Na Rì", "Bánh ngải",
+        "Tôm chua Ba Bể", "Rau bò khai",
+        "Măng vầu", "Xôi ngũ sắc",
+        "Trám đen Hà Châu"
+    ],
+    [
+        "Khu du lịch hồ Núi Cốc",
+        "Chèo thuyền hồ Ba Bể",
+        "Hái chè và thưởng trà Tân Cương",
+        "Khám phá vườn quốc gia Ba Bể",
+        "Tham quan động Puông",
+        "Khám phá động Hua Mạ",
+        "Trekking thác Đầu Đẳng",
+        "Tham quan ATK Định Hóa",
+        "Trải nghiệm du lịch cộng đồng Pác Ngòi",
+        "Khám phá hang Phượng Hoàng",
+        "Tham quan làng nghề chè truyền thống"
+    ],
+    [
+        "Homestay Pác Ngòi (Ba Bể)",
+        "Khu nghỉ dưỡng ven hồ Núi Cốc",
+        "Ba Bể Lake View Homestay",
+        "Ba Be Jungle Houses",
+        "Nhà nghỉ cộng đồng Ba Bể",
+        "Homestay Tân Cương",
+        "Khách sạn trung tâm Thái Nguyên"
+    ],
+),
+
     "Phú Thọ": _d(
         BAC, ["Vĩnh Phúc", "Hòa Bình", "Tam Đảo", "Mai Châu", "Đền Hùng"],
         ["Đền Hùng", "Tam Đảo", "Thiền viện Trúc Lâm Tây Thiên",
