@@ -4,10 +4,9 @@ Chạy: streamlit run app.py
 """
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    KeepTogether, SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 )
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -15,11 +14,19 @@ from xml.sax.saxutils import escape as xml_escape
 import unicodedata
 import html
 import streamlit as st
+import base64
 import json
+import math
 import os
+import pydeck as pdk
+import re
+import random
+import requests
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, timedelta
 from io import BytesIO
+from urllib.parse import urlencode
 
 # PDF
 try:
@@ -57,9 +64,17 @@ def time_to_min(t):
 def has_conflict(activities, new_start, new_end, exclude_id=None):
     ns, ne = time_to_min(new_start), time_to_min(new_end)
     for a in activities:
-        if a.get("id") == exclude_id:
+        if exclude_id is not None and a.get("id") == exclude_id:
             continue
-        s, e = time_to_min(a["start_time"]), time_to_min(a["end_time"])
+        # Hoạt động nhập tay chỉ có "time", không có giờ kết thúc
+        start = a.get("start_time") or a.get("time")
+        if not start:
+            continue
+        s = time_to_min(start)
+        if a.get("end_time"):
+            e = time_to_min(a["end_time"])
+        else:
+            e = s + 1
         if ns < e and ne > s:
             return True
     return False
@@ -95,1194 +110,1060 @@ DESTINATIONS = {
     "Hà Nội": _d(
         BAC, ["Thăng Long"],
         ["Hồ Hoàn Kiếm", "Văn Miếu Quốc Tử Giám", "Lăng Chủ tịch Hồ Chí Minh",
-         "Phố cổ Hà Nội", "Hồ Tây", "Hoàng thành Thăng Long", "Chùa Hương"],
+         "Phố cổ Hà Nội", "Hồ Tây", "Hoàng thành Thăng Long", "Chùa Hương",
+         "Chùa Một Cột", "Đền Ngọc Sơn", "Chùa Trấn Quốc", "Nhà tù Hỏa Lò",
+         "Nhà thờ Lớn Hà Nội", "Cầu Long Biên", "Bảo tàng Dân tộc học Việt Nam",
+         "Bảo tàng Lịch sử Quân sự Việt Nam", "Làng cổ Đường Lâm",
+         "Vườn quốc gia Ba Vì", "Chùa Thầy", "Chùa Tây Phương", "Thành Cổ Loa"],
         ["Phở Thìn", "Bún chả Hương Liên", "Bánh mì 25", "Chả cá Lã Vọng",
-         "Bún bò Nam Bộ", "Cà phê trứng Giảng", "Bún đậu mắm tôm"],
+         "Bún bò Nam Bộ", "Cà phê trứng Giảng", "Bún đậu mắm tôm",
+         "Bún thang", "Bún riêu cua", "Bánh cuốn Thanh Trì", "Bánh tôm Hồ Tây",
+         "Phở cuốn Ngũ Xã", "Xôi xéo", "Cốm làng Vòng", "Kem Tràng Tiền",
+         "Bún ốc Hà Nội"],
         ["Công viên Thủ Lệ", "Vincom Mega Mall Times City", "Nhà hát lớn Hà Nội",
-         "Múa rối nước Thăng Long", "Phố đi bộ Hồ Gươm"],
+         "Múa rối nước Thăng Long", "Phố đi bộ Hồ Gươm",
+         "Làng gốm Bát Tràng", "Làng lụa Vạn Phúc", "Phố bích họa Phùng Hưng",
+         "Phố đi bộ Trịnh Công Sơn", "Lotte Observation Deck", "Thiên Sơn Suối Ngà",
+         "Chợ Đồng Xuân", "Phố Tạ Hiện"],
         ["InterContinental Hanoi Westlake", "Sofitel Legend Metropole",
-         "Hanoi La Siesta", "Sheraton Hanoi Hotel"],
+         "Hanoi La Siesta", "Sheraton Hanoi Hotel",
+         "Melia Hanoi", "JW Marriott Hanoi"],
     ),
-    
-"Hải Phòng": _d(
-    BAC,
-    [
-        "Trung tâm Hải Phòng",
-        "Cát Bà",
-        "Đồ Sơn",
-        "Lan Hạ",
-        "Chí Linh",
-        "Thanh Miện",
-        "Cẩm Giàng",
-        "Tứ Kỳ",
-        "Ninh Giang",
-        "Kinh Môn",
-    ],
-    [
-        # Hải Phòng cũ
-        "Vườn quốc gia Cát Bà",
-        "Vịnh Lan Hạ",
-        "Bãi biển Đồ Sơn",
-        "Bãi biển Cát Cò",
-        "Nhà hát lớn Hải Phòng",
-        "Hồ Tam Bạc",
-        "Khu di tích Bạch Đằng Giang",
-        "Núi Voi",
-        "Khu du lịch Đồi Rồng",
-        "Khu du lịch Hòn Dấu",
-
-        # Hải Dương cũ
-        "Khu di tích Côn Sơn - Kiếp Bạc",
-        "Đền Kiếp Bạc",
-        "Văn miếu Mao Điền",
-        "Đảo Cò Chi Lăng Nam",
-        "Làng gốm Chu Đậu",
-        "Đền Cao An Phụ",
-    ],
-    [
-        # Hải Phòng cũ
-        "Bánh đa cua",
-        "Bánh mì cay Hải Phòng",
-        "Nem cua bể",
-        "Giá bể xào",
-        "Sủi dìn",
-        "Dừa dầm",
-        "Lẩu cua đồng",
-        "Chả chìa Hạ Lũng",
-
-        # Hải Dương cũ
-        "Bánh đậu xanh Hải Dương",
-        "Bánh gai Ninh Giang",
-        "Bún cá rô đồng",
-        "Chả rươi Tứ Kỳ",
-        "Vải thiều Thanh Hà",
-        "Bánh lòng Kinh Môn",
-    ],
-    [
-        "Chèo kayak Vịnh Lan Hạ",
-        "Tham quan Vườn quốc gia Cát Bà",
-        "Tắm biển Đồ Sơn",
-        "Tham quan đảo Hòn Dấu",
-        "Tham quan Bạch Đằng Giang",
-        "Khám phá Núi Voi",
-        "Vui chơi tại Đồi Rồng",
-        "Tham quan Côn Sơn - Kiếp Bạc",
-        "Tham quan Văn miếu Mao Điền",
-        "Khám phá Đảo Cò Chi Lăng Nam",
-        "Trải nghiệm làm gốm Chu Đậu",
-        "Tham quan phố trung tâm Hải Phòng",
-    ],
-    [
-        "Cát Bà Island Resort & Spa",
-        "Flamingo Cát Bà Beach Resort",
-        "The May Legend Catba",
-        "Hòn Dấu Resort",
-        "Dream Dragon Resort",
-        "Nam Cường Hotel Hải Dương",
-        "Purple Lotus Hotel",
-    ],
-),
-
-    
-"Tuyên Quang": _d(
-    BAC,
-    [
-        # Khu vực Hà Giang cũ
-        "Đồng Văn",
-        "Mèo Vạc",
-        "Quản Bạ",
-        "Yên Minh",
-        "Bắc Mê",
-        "Hoàng Su Phì",
-        "Xín Mần",
-        "Vị Xuyên",
-        "Bắc Quang",
-
-        # Khu vực Tuyên Quang cũ
-        "Na Hang",
-        "Lâm Bình",
-        "Chiêm Hóa",
-        "Sơn Dương",
-        "Tân Trào",
-        "Hàm Yên",
-        "Trung tâm Tuyên Quang",
-    ],
-    [
-        # Hà Giang cũ
-        "Cao nguyên đá Đồng Văn",
-        "Đèo Mã Pí Lèng",
-        "Sông Nho Quế",
-        "Cột cờ Lũng Cú",
-        "Dinh thự họ Vương",
-        "Cổng trời Quản Bạ",
-        "Phố cổ Đồng Văn",
-        "Thung lũng Sủng Là",
-        "Ruộng bậc thang Hoàng Su Phì",
-        "Thác Tiên - Đèo Gió",
-        "Làng văn hóa Lô Lô Chải",
-
-        # Tuyên Quang cũ
-        "Khu di tích lịch sử Tân Trào",
-        "Hồ Na Hang - Lâm Bình",
-        "Thác Mơ Na Hang",
-        "Thác Bản Ba",
-        "Suối khoáng nóng Mỹ Lâm",
-        "Quảng trường Nguyễn Tất Thành",
-        "Thành nhà Mạc",
-        "Khu bảo tồn thiên nhiên Na Hang",
-    ],
-    [
-        # Hà Giang cũ
-        "Thắng cố",
-        "Mèn mén",
-        "Cháo ấu tẩu",
-        "Thịt trâu gác bếp",
-        "Bánh tam giác mạch",
-        "Thắng dền",
-        "Phở chua Hà Giang",
-        "Cơm lam Bắc Mê",
-        "Lạp xưởng gác bếp",
-        "Rượu ngô Đồng Văn",
-
-        # Tuyên Quang cũ
-        "Gỏi cá bỗng sông Lô",
-        "Cá suối nướng Na Hang",
-        "Bánh gai Chiêm Hóa",
-        "Cam sành Hàm Yên",
-        "Thịt lợn đen vùng cao",
-        "Xôi ngũ sắc",
-        "Bánh trứng kiến",
-    ],
-    [
-        # Hà Giang cũ
-        "Lễ hội hoa tam giác mạch",
-        "Chợ phiên Đồng Văn",
-        "Chợ tình Khâu Vai",
-        "Chèo thuyền sông Nho Quế",
-        "Tham quan làng văn hóa Lô Lô Chải",
-        "Săn mây tại Yên Minh",
-        "Khám phá phố cổ Đồng Văn",
-        "Tham quan ruộng bậc thang Hoàng Su Phì",
-
-        # Tuyên Quang cũ
-        "Chèo thuyền hồ Na Hang",
-        "Tham quan di tích Tân Trào",
-        "Tắm suối khoáng nóng Mỹ Lâm",
-        "Khám phá thác Bản Ba",
-        "Tham quan thác Mơ Na Hang",
-        "Trải nghiệm du lịch cộng đồng Lâm Bình",
-        "Tham quan Quảng trường Nguyễn Tất Thành",
-    ],
-    [
-        # Homestay và lưu trú Hà Giang cũ
-        "Panhou Retreat",
-        "Homestay Thôn Tha",
-        "Homestay Lô Lô Chải",
-        "Homestay phố cổ Đồng Văn",
-        "Homestay Mèo Vạc",
-        "H'Mong Village Resort",
-
-        # Tuyên Quang cũ
-        "Muong Thanh Grand Tuyen Quang",
-        "Royal Palace Hotel Tuyen Quang",
-        "Homestay Na Hang",
-        "Homestay Lâm Bình",
-        "Homestay Tân Trào",
-        "Suối khoáng Mỹ Lâm",
-    ],
-),
-
-    
-"Lào Cai": _d(
-    BAC,
-    [
-        "Sa Pa", "Y Tý", "Bắc Hà", "Bát Xát",
-        "Mường Khương", "Bảo Yên", "Văn Bàn",
-        "Mù Cang Chải", "Tú Lệ", "Nghĩa Lộ",
-        "Mường Lò", "Suối Giàng", "Trạm Tấu",
-        "Trạm Tấu", "Văn Chấn", "Lục Yên",
-        "Yên Bình", "Hồ Thác Bà"
-    ],
-    [
-        "Fansipan", "Bản Cát Cát", "Thác Bạc",
-        "Nhà thờ đá Sa Pa", "Bản Tả Van",
-        "Thung lũng Mường Hoa", "Bản Lao Chải",
-        "Bản Tả Phìn", "Đèo Ô Quy Hồ",
-        "Cổng trời Ô Quy Hồ", "Chợ phiên Bắc Hà",
-        "Dinh thự Hoàng A Tưởng", "Y Tý",
-        "Ruộng bậc thang Mù Cang Chải",
-        "Đồi mâm xôi La Pán Tẩn", "Đèo Khau Phạ",
-        "Thung lũng Tú Lệ", "Hồ Thác Bà",
-        "Suối Giàng", "Cánh đồng Mường Lò",
-        "Suối khoáng nóng Trạm Tấu",
-        "Thác Háng Tề Chơ", "Hồ Chóp Dù",
-        "Bản Ngòi Tu"
-    ],
-    [
-        "Thắng cố", "Lợn cắp nách", "Cá hồi Sa Pa",
-        "Cá tầm Sa Pa", "Rượu táo mèo",
-        "Xôi ngũ sắc", "Thịt trâu gác bếp",
-        "Cốm Tú Lệ", "Nếp Tú Lệ",
-        "Bánh chưng đen Mường Lò",
-        "Chè Shan tuyết Suối Giàng",
-        "Lạp xưởng gác bếp", "Mèn mén",
-        "Gà đen Sa Pa", "Cá nướng hồ Thác Bà"
-    ],
-    [
-        "Cáp treo Fansipan", "Trekking bản làng",
-        "Tham quan bản Cát Cát",
-        "Khám phá thung lũng Mường Hoa",
-        "Chợ tình Sa Pa", "Chợ đêm Sa Pa",
-        "Tham quan quảng trường Sa Pa",
-        "Săn mây Y Tý", "Khám phá chợ phiên Bắc Hà",
-        "Ngắm ruộng bậc thang Mù Cang Chải",
-        "Chụp ảnh đồi mâm xôi La Pán Tẩn",
-        "Khám phá đèo Khau Phạ",
-        "Trải nghiệm văn hóa Mường Lò",
-        "Tham quan đồi chè Suối Giàng",
-        "Du thuyền hồ Thác Bà",
-        "Trải nghiệm tắm suối khoáng Trạm Tấu"
-    ],
-    [
-        "Hotel de la Coupole - MGallery",
-        "Victoria Sapa Resort & Spa",
-        "Topas Ecolodge",
-        "Pao's Sapa Leisure Hotel",
-        "Silk Path Grand Sapa Resort & Spa",
-        "KK Sapa Hotel",
-        "Sapa Jade Hill Resort & Spa",
-        "Amazing Hotel Sapa",
-        "Muong Thanh Grand Lao Cai Hotel",
-        "Homestay Y Tý",
-        "Homestay Bắc Hà",
-        "Le Champ Tú Lệ Resort Hot Spring & Spa",
-        "Muong Thanh Luxury Nghia Lo Hotel",
-        "Homestay Mù Cang Chải",
-        "Homestay Suối Giàng",
-        "Homestay hồ Thác Bà"
-    ],
-),
-
-   
-"Thái Nguyên": _d(
-    BAC,
-    [
-        "Trung tâm Thái Nguyên", "Định Hóa", "Đại Từ",
-        "Tân Cương", "Phú Lương", "Ba Bể", "Chợ Đồn",
-        "Na Rì", "Ngân Sơn", "Pác Nặm", "Bạch Thông",
-        "Chợ Mới", "Vườn quốc gia Ba Bể"
-    ],
-    [
-        "Hồ Ba Bể", "Hồ Núi Cốc",
-        "Bảo tàng Văn hóa các dân tộc Việt Nam",
-        "Đồi chè Tân Cương", "Thác Đầu Đẳng",
-        "An toàn khu ATK Định Hóa",
-        "Động Puông", "Ao Tiên Ba Bể",
-        "Đền An Mạ", "Thác Nà Đăng",
-        "Khu di tích lịch sử Nà Tu",
-        "Hang Phượng Hoàng", "Suối Mỏ Gà",
-        "Động Hua Mạ", "Thác Bạc Bản Vàng"
-    ],
-    [
-        "Chè Thái Nguyên", "Bánh chưng Bờ Đậu",
-        "Cá suối nướng Ba Bể", "Cơm lam",
-        "Khâu nhục Bắc Kạn", "Lạp xưởng hun khói",
-        "Miến dong Na Rì", "Bánh ngải",
-        "Tôm chua Ba Bể", "Rau bò khai",
-        "Măng vầu", "Xôi ngũ sắc",
-        "Trám đen Hà Châu"
-    ],
-    [
-        "Khu du lịch hồ Núi Cốc",
-        "Chèo thuyền hồ Ba Bể",
-        "Hái chè và thưởng trà Tân Cương",
-        "Khám phá vườn quốc gia Ba Bể",
-        "Tham quan động Puông",
-        "Khám phá động Hua Mạ",
-        "Trekking thác Đầu Đẳng",
-        "Tham quan ATK Định Hóa",
-        "Trải nghiệm du lịch cộng đồng Pác Ngòi",
-        "Khám phá hang Phượng Hoàng",
-        "Tham quan làng nghề chè truyền thống"
-    ],
-    [
-        "Homestay Pác Ngòi (Ba Bể)",
-        "Khu nghỉ dưỡng ven hồ Núi Cốc",
-        "Ba Bể Lake View Homestay",
-        "Ba Be Jungle Houses",
-        "Nhà nghỉ cộng đồng Ba Bể",
-        "Homestay Tân Cương",
-        "Khách sạn trung tâm Thái Nguyên"
-    ],
-),
-
-    
-"Phú Thọ": _d(
-    BAC,
-    [
-        "Việt Trì", "Đền Hùng", "Thanh Sơn", "Tân Sơn",
-        "Thanh Thủy", "Xuân Sơn", "Tam Đảo", "Tây Thiên",
-        "Vĩnh Yên", "Đại Lải", "Sông Lô", "Hòa Bình",
-        "Mai Châu", "Thung Nai", "Cao Phong", "Lạc Sơn",
-        "Kim Bôi", "Đà Bắc"
-    ],
-    [
-        "Khu di tích lịch sử Đền Hùng",
-        "Vườn quốc gia Xuân Sơn",
-        "Đầm Ao Châu",
-        "Khu du lịch nước khoáng nóng Thanh Thủy",
-        "Tam Đảo",
-        "Thiền viện Trúc Lâm Tây Thiên",
-        "Thác Bạc Tam Đảo",
-        "Hồ Đại Lải",
-        "Flamingo Đại Lải",
-        "Hồ Xạ Hương",
-        "Tháp Bình Sơn",
-        "Hồ Hòa Bình",
-        "Thung Nai",
-        "Thung lũng Mai Châu",
-        "Bản Lác",
-        "Bản Pom Coọng",
-        "Đèo Thung Khe",
-        "Thác Gò Lào",
-        "Suối khoáng nóng Kim Bôi",
-        "Động Đá Bạc",
-        "Nhà máy thủy điện Hòa Bình",
-        "Đồi chè Thanh Sơn"
-    ],
-    [
-        "Thịt chua Thanh Sơn",
-        "Cá thính Lâm Thao",
-        "Bánh tai Phú Thọ",
-        "Bánh chưng Đất Tổ",
-        "Rau sắn Phú Thọ",
-        "Gà đồi Tam Đảo",
-        "Ngọn su su Tam Đảo",
-        "Lợn mán",
-        "Cơm lam Mai Châu",
-        "Bê chao Mai Châu",
-        "Cá nướng sông Đà",
-        "Thịt lợn muối chua Hòa Bình",
-        "Cam Cao Phong",
-        "Măng đắng",
-        "Xôi ngũ sắc"
-    ],
-    [
-        "Lễ hội Đền Hùng",
-        "Tham quan Khu di tích Đền Hùng",
-        "Tắm khoáng nóng Thanh Thủy",
-        "Khám phá Vườn quốc gia Xuân Sơn",
-        "Nghỉ dưỡng tại Tam Đảo",
-        "Tham quan Thiền viện Trúc Lâm Tây Thiên",
-        "Chèo thuyền hồ Đại Lải",
-        "Nghỉ dưỡng tại Flamingo Đại Lải",
-        "Tham quan hồ Hòa Bình",
-        "Du thuyền khám phá Thung Nai",
-        "Trải nghiệm du lịch cộng đồng bản Lác",
-        "Khám phá văn hóa dân tộc Thái ở Mai Châu",
-        "Trekking đèo Thung Khe",
-        "Tắm suối khoáng nóng Kim Bôi",
-        "Tham quan thủy điện Hòa Bình"
-    ],
-    [
-        "Flamingo Đại Lải Resort",
-        "Tam Đảo Belvedere Resort",
-        "Mai Châu Lodge",
-        "Mai Châu Ecolodge",
-        "Avana Retreat",
-        "Serena Resort Kim Bôi",
-        "Ivory Villas & Resort",
-        "Mai Châu Hideaway Lake Resort",
-        "FLC Vĩnh Phúc Resort",
-        "Khu nghỉ dưỡng khoáng nóng Thanh Thủy"
-    ],
-),
-
+    "Hải Phòng": _d(
+        BAC, ["Hải Dương", "Cát Bà", "Đồ Sơn", "Lan Hạ"],
+        ["Vườn quốc gia Cát Bà", "Vịnh Lan Hạ", "Bãi biển Đồ Sơn",
+         "Nhà hát lớn Hải Phòng", "Khu di tích Côn Sơn - Kiếp Bạc",
+         "Văn miếu Mao Điền",
+         "Đảo Hòn Dấu", "Pháo đài Thần công Cát Bà", "Hang Quân Y",
+         "Làng chài Việt Hải", "Đền Nghè", "Khu di tích Bạch Đằng Giang",
+         "Đảo Cò Chi Lăng Nam", "Đền thờ Chu Văn An"],
+        ["Bánh đa cua", "Bánh mì cay Hải Phòng", "Nem cua bể",
+         "Bánh đậu xanh Hải Dương",
+         "Bún cá cay Hải Phòng", "Bánh bèo Hải Phòng", "Giá bể xào", "Lẩu cua đồng",
+         "Cà phê cốt dừa", "Bún tôm Hải Phòng", "Vải thiều Thanh Hà",
+         "Bánh gai Ninh Giang", "Chả rươi Tứ Kỳ"],
+        ["Chèo kayak Vịnh Lan Hạ", "Lễ hội chọi trâu Đồ Sơn", "Công viên Tam Bạc",
+         "Bãi tắm Cát Cò", "Bãi biển Tùng Thu", "Phố đi bộ Tam Bạc", "Leo núi Ngự Lâm"],
+        ["Cát Bà Island Resort & Spa", "Flamingo Cát Bà Beach Resort",
+         "Hòn Dấu Resort"],
+    ),
+    "Tuyên Quang": _d(
+        BAC, ["Hà Giang", "Đồng Văn", "Mã Pí Lèng", "Na Hang",
+         "Hoàng Su Phì", "Mèo Vạc", "Quản Bạ"],
+        ["Cao nguyên đá Đồng Văn", "Đèo Mã Pí Lèng", "Cột cờ Lũng Cú",
+         "Dinh thự họ Vương", "Cổng trời Quản Bạ", "Khu di tích Tân Trào",
+         "Hồ Na Hang - Lâm Bình",
+         "Sông Nho Quế", "Hẻm Tu Sản", "Phố cổ Đồng Văn", "Núi Đôi Quản Bạ",
+         "Dốc Thẩm Mã", "Làng văn hóa Lũng Cẩm", "Làng Lô Lô Chải",
+         "Ruộng bậc thang Hoàng Su Phì", "Thác Khuổi Nhi", "Động Tiên (Hàm Yên)",
+         "Đền Hạ Tuyên Quang", "Căng Bắc Mê"],
+        ["Thắng cố", "Mèn mén", "Cháo ấu tẩu", "Thịt trâu gác bếp",
+         "Bánh tam giác mạch",
+         "Xôi ngũ sắc", "Thắng dền", "Bánh cuốn trứng Đồng Văn", "Phở Tráng Kìm",
+         "Lẩu gà đen", "Cam sành Hàm Yên", "Bánh gai Chiêm Hóa", "Mật ong bạc hà",
+         "Rượu ngô Thanh Vân"],
+        ["Lễ hội hoa tam giác mạch", "Chợ phiên Đồng Văn", "Chợ tình Khâu Vai",
+         "Chèo thuyền hồ Na Hang",
+         "Đi thuyền sông Nho Quế", "Chợ phiên Mèo Vạc", "Lễ hội Thành Tuyên",
+         "Suối khoáng Mỹ Lâm", "Trekking Tây Côn Lĩnh"],
+        ["Panhou Village Resort", "Homestay Thôn Tha (Quản Bạ)",
+         "Homestay Mèo Vạc"],
+    ),
+    "Lào Cai": _d(
+        BAC, ["Yên Bái", "Sa Pa", "Sapa", "Mù Cang Chải", "Y Tý",
+         "Bắc Hà", "Nghĩa Lộ", "Tú Lệ"],
+        ["Fansipan", "Bản Cát Cát", "Thác Bạc", "Nhà thờ đá Sa Pa",
+         "Bản Tả Van", "Ruộng bậc thang Mù Cang Chải", "Đèo Khau Phạ",
+         "Hồ Thác Bà",
+         "Bản Tả Phìn", "Bản Lao Chải", "Đèo Ô Quy Hồ", "Cổng trời Sa Pa",
+         "Thung lũng Mường Hoa", "Bãi đá cổ Sa Pa", "Dinh thự Hoàng A Tưởng",
+         "Đồi mâm xôi Mù Cang Chải", "Thung lũng Tú Lệ", "Cánh đồng Mường Lò",
+         "Suối Giàng", "Đền Bảo Hà"],
+        ["Thắng cố", "Lợn cắp nách", "Cá hồi Sa Pa", "Rượu táo mèo",
+         "Xôi ngũ sắc", "Cốm Tú Lệ",
+         "Phở chua Bắc Hà", "Đồ nướng Sa Pa", "Lẩu cá tầm", "Cơm lam",
+         "Thịt trâu gác bếp", "Rượu ngô Bản Phố", "Mận tam hoa Bắc Hà",
+         "Chè Shan tuyết Suối Giàng"],
+        ["Cáp treo Fansipan", "Trekking bản làng", "Chợ tình Sa Pa",
+         "Chợ đêm Sa Pa", "Quảng trường Sa Pa",
+         "Chợ phiên Bắc Hà", "Khu du lịch Hàm Rồng", "Tắm lá thuốc người Dao Đỏ",
+         "Dù lượn đèo Khau Phạ", "Săn mây Y Tý", "Tắm suối khoáng Tú Lệ",
+         "Tàu hỏa leo núi Mường Hoa"],
+        ["Hotel de la Coupole - MGallery", "Victoria Sapa Resort & Spa",
+         "Topas Ecolodge", "Pao's Sapa Leisure Hotel",
+         "Silk Path Grand Sapa Resort", "Mù Cang Chải Ecolodge"],
+    ),
+    "Thái Nguyên": _d(
+        BAC, ["Bắc Kạn", "Ba Bể", "Hồ Núi Cốc"],
+        ["Hồ Ba Bể", "Hồ Núi Cốc", "Bảo tàng Văn hóa các dân tộc Việt Nam",
+         "Đồi chè Tân Cương", "Thác Đầu Đẳng", "An toàn khu ATK Định Hóa",
+         "Động Puông", "Ao Tiên", "Động Hua Mạ", "Đảo An Mạ",
+         "Hang Phượng Hoàng - Suối Mỏ Gà", "Đền Đuổm", "Chùa Hang Thái Nguyên",
+         "Động Nàng Tiên (Na Rì)", "Vườn quốc gia Ba Bể"],
+        ["Chè Thái Nguyên", "Bánh chưng Bờ Đậu", "Cá suối nướng Ba Bể",
+         "Cơm lam",
+         "Tôm chua Ba Bể", "Miến dong Na Rì", "Bánh ngải", "Bánh gio Bắc Kạn",
+         "Đậu phụ Bình Long", "Nem chua Đại Từ", "Hồng không hạt Bắc Kạn"],
+        ["Khu du lịch hồ Núi Cốc", "Chèo thuyền hồ Ba Bể", "Hái chè và thưởng trà",
+         "Kayak hồ Ba Bể", "Lễ hội Lồng Tồng Ba Bể", "Festival Trà Thái Nguyên",
+         "Hồ Ghềnh Chè", "Suối Kẹm La Bằng"],
+        ["Homestay Pác Ngòi (Ba Bể)", "Khu nghỉ dưỡng ven hồ Núi Cốc"],
+    ),
+    "Phú Thọ": _d(
+        BAC, ["Vĩnh Phúc", "Hòa Bình", "Tam Đảo", "Mai Châu", "Đền Hùng",
+         "Việt Trì", "Kim Bôi"],
+        ["Đền Hùng", "Tam Đảo", "Thiền viện Trúc Lâm Tây Thiên",
+         "Vườn quốc gia Xuân Sơn", "Thung lũng Mai Châu", "Hồ Hòa Bình",
+         "Thung Nai",
+         "Đầm Ao Châu", "Đồi chè Long Cốc", "Nhà thờ đá Tam Đảo", "Tháp Bình Sơn",
+         "Vườn quốc gia Tam Đảo", "Động Thác Bờ", "Đèo Thung Khe", "Thác Gò Lào",
+         "Bảo tàng Không gian văn hóa Mường", "Miếu Lãi Lèn"],
+        ["Thịt chua Thanh Sơn", "Gà đồi Tam Đảo", "Cá thính Lâm Thao",
+         "Cơm lam Mai Châu", "Bê chao Mai Châu",
+         "Bánh tai Phú Thọ", "Rau sắn muối chua", "Bưởi Đoan Hùng",
+         "Ngọn su su Tam Đảo", "Cá nướng sông Đà", "Cam Cao Phong", "Lợn mán thui luồng"],
+        ["Flamingo Đại Lải", "Khu nước khoáng nóng Thanh Thủy",
+         "Lễ hội Đền Hùng", "Bản Lác Mai Châu",
+         "Suối khoáng Kim Bôi", "Săn mây Hang Kia - Pà Cò", "Hát Xoan Phú Thọ",
+         "Đạp xe Mai Châu", "Du thuyền hồ Hòa Bình"],
+        ["Flamingo Đại Lải Resort", "Tam Đảo Belvedere Resort",
+         "Mai Châu Lodge", "Mai Châu Ecolodge",
+         "Serena Resort Kim Bôi", "Avana Retreat Mai Châu"],
+    ),
     "Bắc Ninh": _d(
         BAC, ["Bắc Giang", "Tây Yên Tử", "Quan họ", "Lục Ngạn"],
         ["Chùa Dâu", "Chùa Bút Tháp", "Đền Đô", "Chùa Phật Tích",
-         "Khu di tích Tây Yên Tử", "Chùa Vĩnh Nghiêm", "Hồ Cấm Sơn"],
+         "Khu di tích Tây Yên Tử", "Chùa Vĩnh Nghiêm", "Hồ Cấm Sơn",
+         "Văn miếu Bắc Ninh", "Đền Bà Chúa Kho", "Thành cổ Bắc Ninh", "Đình Đình Bảng",
+         "Chùa Bổ Đà", "Làng cổ Thổ Hà", "Khu di tích Hoàng Hoa Thám",
+         "Rừng nguyên sinh Khe Rỗ", "Hồ Khuôn Thần"],
         ["Bánh phu thê Đình Bảng", "Nem Bùi", "Bánh đa Kế", "Vải thiều Lục Ngạn",
-         "Gà đồi Yên Thế"],
+         "Gà đồi Yên Thế",
+         "Cháo thái Đình Tổ", "Bánh khoai Thị Cầu", "Bánh tẻ Làng Chờ",
+         "Bánh khúc làng Diềm", "Mì gạo Chũ", "Bánh đúc Đồng Quan", "Rượu làng Vân"],
         ["Hát dân ca Quan họ", "Làng tranh Đông Hồ", "Làng gốm Phù Lãng",
-         "Làng đúc đồng Đại Bái"],
+         "Làng đúc đồng Đại Bái",
+         "Hội Lim", "Làng quan họ Diềm", "Làng gỗ mỹ nghệ Đồng Kỵ",
+         "Vườn vải thiều Lục Ngạn", "Cáp treo Tây Yên Tử", "Đồng Cao (Sơn Động)"],
         ["Khu du lịch sinh thái Suối Mỡ", "Homestay vườn vải Lục Ngạn"],
     ),
-   
-"Quảng Ninh": _d(
-    BAC,
-    [
-        "Hạ Long", "Bãi Cháy", "Cẩm Phả", "Uông Bí",
-        "Đông Triều", "Vân Đồn", "Cô Tô", "Móng Cái",
-        "Tiên Yên", "Bình Liêu", "Ba Chẽ", "Đầm Hà",
-        "Hải Hà", "Yên Tử", "Quan Lạn", "Minh Châu"
-    ],
-    [
-        "Vịnh Hạ Long",
-        "Hang Sửng Sốt",
-        "Động Thiên Cung",
-        "Đảo Tuần Châu",
-        "Bãi biển Bãi Cháy",
-        "Bảo tàng Quảng Ninh",
-        "Núi Bài Thơ",
-        "Vịnh Bái Tử Long",
-        "Đảo Cô Tô",
-        "Đảo Quan Lạn",
-        "Đảo Minh Châu",
-        "Khu di tích danh thắng Yên Tử",
-        "Chùa Ba Vàng",
-        "Thác Khe Vằn",
-        "Cửa khẩu quốc tế Móng Cái",
-        "Mũi Sa Vĩ",
-        "Bãi biển Trà Cổ",
-        "Đảo Ngọc Vừng",
-        "Khu du lịch sinh thái Thác Mơ",
-        "Phố cổ Tiên Yên"
-    ],
-    [
-        "Chả mực Hạ Long",
-        "Bún bề bề",
-        "Sá sùng",
-        "Ngán Quảng Ninh",
-        "Bánh cuốn chả mực",
-        "Sam biển",
-        "Hàu nướng",
-        "Cù kỳ Móng Cái",
-        "Gà Tiên Yên",
-        "Khâu nhục Tiên Yên",
-        "Bánh gật gù",
-        "Rượu mơ Yên Tử",
-        "Ruốc tôm Hạ Long",
-        "Miến dong Bình Liêu",
-        "Trứng vịt biển Đồng Rui"
-    ],
-    [
-        "Tham quan vịnh Hạ Long",
-        "Du thuyền ngủ đêm trên vịnh",
-        "Chèo kayak vịnh Hạ Long",
-        "Vui chơi tại Sun World Hạ Long",
-        "Trải nghiệm cáp treo Nữ Hoàng",
-        "Dạo phố đi bộ Bãi Cháy",
-        "Tham quan Bảo tàng Quảng Ninh",
-        "Leo núi và tham quan Yên Tử",
-        "Khám phá vịnh Bái Tử Long",
-        "Tắm biển và khám phá đảo Cô Tô",
-        "Khám phá đảo Quan Lạn",
-        "Tắm biển Trà Cổ",
-        "Check-in mũi Sa Vĩ",
-        "Khám phá phố cổ Tiên Yên",
-        "Trekking thác Khe Vằn",
-        "Trải nghiệm du lịch cộng đồng Bình Liêu"
-    ],
-    [
-        "Vinpearl Resort & Spa Hạ Long",
-        "Paradise Suites Hotel",
-        "Wyndham Legend Hạ Long",
-        "Novotel Hạ Long Bay",
-        "FLC Grand Hotel Hạ Long",
-        "The Yacht Hotel by DC",
-        "Legacy Yên Tử - MGallery",
-        "Angsana Quan Lạn",
-        "Cô Tô Eco Lodge",
-        "Yoko Onsen Quang Hanh"
-    ],
-),
-
-    
-"Ninh Bình": _d(
-    BAC,
-    [
-        "Hoa Lư", "Tràng An", "Tam Cốc", "Gia Viễn",
-        "Nho Quan", "Cúc Phương", "Kim Sơn", "Phát Diệm",
-        "Tam Chúc", "Phủ Lý", "Kim Bảng", "Duy Tiên",
-        "Nam Định", "Phủ Dầy", "Giao Thủy", "Hải Hậu",
-        "Thịnh Long", "Quất Lâm", "Xuân Thủy"
-    ],
-    [
-        "Quần thể danh thắng Tràng An",
-        "Tam Cốc - Bích Động",
-        "Cố đô Hoa Lư",
-        "Chùa Bái Đính",
-        "Vườn quốc gia Cúc Phương",
-        "Đầm Vân Long",
-        "Hang Múa",
-        "Nhà thờ đá Phát Diệm",
-        "Khu du lịch Tam Chúc",
-        "Chùa Địa Tạng Phi Lai",
-        "Bát Cảnh Sơn",
-        "Đền Trần Nam Định",
-        "Chùa Phổ Minh",
-        "Phủ Dầy",
-        "Nhà thờ đổ Hải Lý",
-        "Vườn quốc gia Xuân Thủy",
-        "Bãi biển Thịnh Long",
-        "Bãi biển Quất Lâm",
-        "Cồn Lu - Cồn Ngạn",
-        "Làng Vũ Đại"
-    ],
-    [
-        "Dê núi Ninh Bình",
-        "Cơm cháy Ninh Bình",
-        "Gỏi cá nhệch Kim Sơn",
-        "Phở bò Nam Định",
-        "Chuối ngự Đại Hoàng",
-        "Bánh cuốn Phủ Lý",
-        "Cá kho làng Vũ Đại",
-        "Bánh gai Bà Thi",
-        "Nem nắm Giao Thủy",
-        "Bánh nhãn Hải Hậu",
-        "Kẹo sìu châu Nam Định",
-        "Bún đũa Nam Định",
-        "Miến lươn Ninh Bình",
-        "Ốc núi Ninh Bình",
-        "Rượu Kim Sơn"
-    ],
-    [
-        "Chèo thuyền Tràng An",
-        "Đạp xe khám phá Tam Cốc",
-        "Leo núi Hang Múa",
-        "Tham quan chùa Tam Chúc",
-        "Khám phá Vườn quốc gia Cúc Phương",
-        "Tham quan nhà thờ đá Phát Diệm",
-        "Trải nghiệm làng thêu Văn Lâm",
-        "Tham quan đền Trần Nam Định",
-        "Tham quan Phủ Dầy",
-        "Khám phá Vườn quốc gia Xuân Thủy",
-        "Trải nghiệm du lịch sinh thái vùng đất ngập nước",
-        "Tắm biển Thịnh Long",
-        "Tắm biển Quất Lâm",
-        "Tham quan làng nghề và thưởng thức cá kho làng Vũ Đại",
-        "Tham quan làng nghề truyền thống Hà Nam"
-    ],
-    [
-        "Emeralda Resort Ninh Bình",
-        "Tam Cốc Garden Resort",
-        "Hidden Charm Ninh Bình",
-        "Ninh Bình Legend Hotel",
-        "The Reed Hotel Ninh Bình",
-        "Nam Cường Nam Định Hotel"
-    ],
-),
-
-    
-"Hưng Yên": _d(
-    BAC,
-    [
-        "Phố Hiến", "Văn Giang", "Văn Lâm", "Khoái Châu",
-        "Ân Thi", "Kim Động", "Tiên Lữ", "Phù Cừ",
-        "Thái Bình", "Tiền Hải", "Thái Thụy", "Đông Hưng",
-        "Hưng Hà", "Quỳnh Phụ", "Kiến Xương", "Vũ Thư",
-        "Đồng Châu", "Cồn Vành", "Cồn Đen"
-    ],
-    [
-        "Phố Hiến",
-        "Đền Đa Hòa - Chử Đồng Tử",
-        "Văn miếu Xích Đằng",
-        "Chùa Chuông",
-        "Đền Mẫu Hưng Yên",
-        "Ecopark",
-        "Làng Nôm",
-        "Đền Trần Thái Bình",
-        "Chùa Keo",
-        "Khu di tích lăng mộ và đền thờ các vua Trần",
-        "Nhà thờ Bác Trạch",
-        "Biển Đồng Châu",
-        "Biển Cồn Vành",
-        "Biển Cồn Đen",
-        "Khu bảo tồn thiên nhiên đất ngập nước Tiền Hải",
-        "Cồn Lu - Cồn Ngạn",
-        "Làng vườn Bách Thuận",
-        "Đền Đồng Bằng",
-        "Đền Tiên La",
-        "Nhà lưu niệm Chủ tịch Hồ Chí Minh"
-    ],
-    [
-        "Nhãn lồng Hưng Yên",
-        "Gà Đông Tảo",
-        "Chả gà Mễ Sở",
-        "Bánh cáy làng Nguyễn",
-        "Canh cá Quỳnh Côi",
-        "Bánh nghệ Tiền Hải",
-        "Nộm sứa Thái Thụy",
-        "Gỏi nhệch Thái Thụy",
-        "Bánh gai Đại Đồng",
-        "Bún bung Thái Bình",
-        "Ổi Bo",
-        "Bánh giò Bến Hiệp",
-        "Cá mòi Diêm Điền",
-        "Nem chạo Vị Thủy",
-        "Rươi Tứ Kỳ"
-    ],
-    [
-        "Tham quan Phố Hiến",
-        "Lễ hội Chử Đồng Tử",
-        "Tham quan Ecopark",
-        "Khám phá làng Nôm",
-        "Tham quan đền Trần Thái Bình",
-        "Tham quan chùa Keo",
-        "Tắm biển Đồng Châu",
-        "Khám phá biển Cồn Vành",
-        "Khám phá biển Cồn Đen",
-        "Trải nghiệm du lịch sinh thái Tiền Hải",
-        "Tham quan làng vườn Bách Thuận",
-        "Tham quan đền Đồng Bằng",
-        "Khám phá văn hóa làng quê đồng bằng Bắc Bộ",
-        "Trải nghiệm ẩm thực đặc sản Thái Bình"
-    ],
-    [
-        "Khu nghỉ dưỡng biển Đồng Châu",
-        "Khách sạn Thái Bình Dream",
-        "Selegend Hotel Thái Bình",
-        "Khách sạn Hưng Yên",
-        "Ecopark serviced apartments"
-    ],
-),
-
-   
-"Cao Bằng": _d(
-    BAC,
-    [
-        "Trùng Khánh", "Trùng Khánh - Bản Giốc",
-        "Hà Quảng", "Pác Bó", "Quảng Hòa",
-        "Hòa An", "Nguyên Bình", "Phja Oắc",
-        "Bảo Lạc", "Bảo Lâm", "Thạch An",
-        "Hạ Lang", "Thành phố Cao Bằng"
-    ],
-    [
-        "Thác Bản Giốc",
-        "Động Ngườm Ngao",
-        "Hồ Thang Hen",
-        "Khu di tích quốc gia đặc biệt Pác Bó",
-        "Suối Lê Nin",
-        "Núi Mắt Thần",
-        "Vườn quốc gia Phja Oắc - Phja Đén",
-        "Đèo Mã Phục",
-        "Làng đá Khuổi Ky",
-        "Chùa Phật Tích Trúc Lâm Bản Giốc",
-        "Sông Quây Sơn",
-        "Thác Nặm Trá",
-        "Hang Ngườm Pục",
-        "Thác Cò Là",
-        "Di tích chiến thắng Đông Khê",
-        "Khu di tích Kim Đồng",
-        "Đền Kỳ Sầm",
-        "Làng rèn Phúc Sen",
-        "Thành nhà Mạc Cao Bằng"
-    ],
-    [
-        "Bánh cuốn Cao Bằng",
-        "Vịt quay 7 vị",
-        "Hạt dẻ Trùng Khánh",
-        "Phở chua Cao Bằng",
-        "Bánh khảo",
-        "Lạp sườn hun khói",
-        "Bánh áp chao",
-        "Xôi trám",
-        "Miến dong Phia Đén",
-        "Rau dạ hiến",
-        "Cá trầm hương",
-        "Thạch đen",
-        "Măng chua",
-        "Khâu nhục",
-        "Bánh trứng kiến"
-    ],
-    [
-        "Tham quan thác Bản Giốc",
-        "Khám phá động Ngườm Ngao",
-        "Chèo bè trên sông Quây Sơn",
-        "Tham quan khu di tích Pác Bó",
-        "Khám phá hồ Thang Hen",
-        "Trekking núi Mắt Thần",
-        "Khám phá vườn quốc gia Phja Oắc - Phja Đén",
-        "Tham quan làng đá Khuổi Ky",
-        "Trải nghiệm làng nghề rèn Phúc Sen",
-        "Tham quan chợ phiên vùng cao",
-        "Khám phá đèo Mã Phục",
-        "Tham quan khu di tích Kim Đồng",
-        "Trải nghiệm văn hóa dân tộc Tày, Nùng"
-    ],
-    [
-        "Lan's Homestay Bản Giốc",
-        "Yến Nhi Homestay Bản Giốc",
-        "Khu nghỉ dưỡng Sài Gòn - Bản Giốc",
-        "Primrose Homestay Cao Bằng",
-        "Max Boutique Hotel Cao Bằng",
-        "Jeanne Hotel Cao Bằng",
-        "Pia Homestay Cao Bằng",
-        "Phia Đén Ecolodge"
-    ],
-),
-
-    
-"Lạng Sơn": _d(
-    BAC,
-    [
-        "Thành phố Lạng Sơn", "Mẫu Sơn", "Bắc Sơn",
-        "Chi Lăng", "Hữu Lũng", "Văn Quan",
-        "Bình Gia", "Tràng Định", "Lộc Bình",
-        "Đình Lập", "Cao Lộc", "Kỳ Lừa",
-        "Đồng Đăng", "Hữu Nghị"
-    ],
-    [
-        "Chùa Tam Thanh",
-        "Động Nhị Thanh",
-        "Thành nhà Mạc",
-        "Khu du lịch Mẫu Sơn",
-        "Ải Chi Lăng",
-        "Khu du lịch Bắc Sơn",
-        "Thung lũng hoa Bắc Sơn",
-        "Núi Nà Lay",
-        "Đền Mẫu Đồng Đăng",
-        "Cửa khẩu quốc tế Hữu Nghị",
-        "Chợ Đông Kinh",
-        "Chợ Kỳ Lừa",
-        "Thác Đăng Mò",
-        "Hồ Nà Tâm",
-        "Hang Keng Tao",
-        "Đền Bắc Lệ",
-        "Di tích khởi nghĩa Bắc Sơn",
-        "Thảo nguyên Đồng Lâm",
-        "Suối Long Đầu",
-        "Chùa Thành Lạng Sơn"
-    ],
-    [
-        "Phở chua Lạng Sơn",
-        "Vịt quay Lạng Sơn",
-        "Khâu nhục",
-        "Lợn quay Lạng Sơn",
-        "Bánh cuốn trứng Lạng Sơn",
-        "Bánh áp chao",
-        "Bánh ngải",
-        "Bánh cao sằng",
-        "Nem nướng Hữu Lũng",
-        "Măng ớt Lạng Sơn",
-        "Na Chi Lăng",
-        "Hồng Bảo Lâm",
-        "Quýt Bắc Sơn",
-        "Rượu Mẫu Sơn",
-        "Mật ong rừng"
-    ],
-    [
-        "Tham quan chợ đêm Kỳ Lừa",
-        "Săn mây Mẫu Sơn",
-        "Trải nghiệm lễ hội Lồng Tồng",
-        "Khám phá thung lũng Bắc Sơn",
-        "Leo núi Nà Lay",
-        "Tham quan cửa khẩu quốc tế Hữu Nghị",
-        "Khám phá thảo nguyên Đồng Lâm",
-        "Tham quan Ải Chi Lăng",
-        "Khám phá động Tam Thanh - Nhị Thanh",
-        "Trekking thác Đăng Mò",
-        "Tham quan làng văn hóa du lịch cộng đồng",
-        "Trải nghiệm văn hóa dân tộc Tày, Nùng"
-    ],
-    [
-        "Khu nghỉ dưỡng Mẫu Sơn",
-        "Four Points by Sheraton Lang Son",
-        "Muong Thanh Luxury Lang Son Hotel",
-        "Sojo Hotel Lang Son",
-        "A1 Hotel Lang Son",
-        "Homestay Bắc Sơn",
-        "Homestay Mẫu Sơn",
-        "Homestay Đồng Lâm"
-    ],
-),
-
-   
-"Điện Biên": _d(
-    BAC,
-    [
-        "Điện Biên Phủ", "Mường Thanh", "Mường Phăng",
-        "Tuần Giáo", "Mường Lay", "Tủa Chùa",
-        "Mường Chà", "Điện Biên Đông", "Nậm Pồ"
-    ],
-    [
-        "Đồi A1",
-        "Hầm Đờ Cát",
-        "Bảo tàng Chiến thắng Điện Biên Phủ",
-        "Cánh đồng Mường Thanh",
-        "Hồ Pá Khoang",
-        "Thành Bản Phủ",
-        "Sở chỉ huy chiến dịch Điện Biên Phủ",
-        "Nghĩa trang liệt sĩ A1",
-        "Đồi Him Lam",
-        "Đồi D1",
-        "Tượng đài Chiến thắng Điện Biên Phủ",
-        "Cầu Mường Thanh",
-        "Đèo Pha Đin",
-        "Động Pa Thơm",
-        "Cao nguyên đá Tủa Chùa",
-        "Chợ phiên Tả Sìn Thàng"
-    ],
-    [
-        "Pa pỉnh tộp",
-        "Xôi nếp nương",
-        "Thịt trâu gác bếp",
-        "Gạo Điện Biên",
-        "Gà đen",
-        "Rau hoa ban",
-        "Nộm hoa ban",
-        "Bắp cải cuốn nhót xanh",
-        "Cá suối nướng",
-        "Chẩm chéo",
-        "Rêu đá nướng",
-        "Sâu chít"
-    ],
-    [
-        "Tham quan quần thể di tích Chiến trường Điện Biên Phủ",
-        "Tham quan Bảo tàng Chiến thắng Điện Biên Phủ",
-        "Lễ hội hoa ban",
-        "Chèo thuyền hồ Pá Khoang",
-        "Khám phá Sở chỉ huy chiến dịch Điện Biên Phủ",
-        "Khám phá đèo Pha Đin",
-        "Trải nghiệm chợ phiên vùng cao",
-        "Khám phá văn hóa dân tộc Thái",
-        "Tham quan cao nguyên đá Tủa Chùa"
-    ],
-    [
-        "Mường Thanh Grand Điện Biên Phủ",
-        "Him Lam Hotel",
-        "Ruby Hotel Điện Biên",
-        "Homestay bản Mển",
-        "Homestay bản Ten",
-        "Homestay Mường Phăng"
-    ],
-),
-
-    
-"Lai Châu": _d(
-    BAC,
-    [
-        "Tam Đường", "Sìn Hồ", "Phong Thổ",
-        "Mường Tè", "Than Uyên", "Tân Uyên",
-        "Nậm Nhùn", "Ô Quy Hồ", "Putaleng"
-    ],
-    [
-        "Đèo Ô Quy Hồ",
-        "Cầu kính Rồng Mây",
-        "Thác Tác Tình",
-        "Đỉnh Putaleng",
-        "Cao nguyên Sìn Hồ",
-        "Đỉnh Bạch Mộc Lương Tử",
-        "Đỉnh Pu Ta Leng",
-        "Đỉnh Tả Liên Sơn",
-        "Bản Sin Suối Hồ",
-        "Quần thể hang động Pusamcap",
-        "Thác Nậm Lúc",
-        "Hồ thủy điện Sơn La - khu vực Lai Châu",
-        "Cột mốc biên giới Ma Lù Thàng",
-        "Động Tiên Sơn"
-    ],
-    [
-        "Thịt trâu gác bếp",
-        "Gà đen Sìn Hồ",
-        "Cá hồi Tam Đường",
-        "Lợn cắp nách",
-        "Xôi tím",
-        "Lam nhọ",
-        "Pa pỉnh tộp",
-        "Rêu đá nướng",
-        "Rau bò khai",
-        "Măng đắng",
-        "Cá suối nướng",
-        "Chẩm chéo"
-    ],
-    [
-        "Trekking Putaleng",
-        "Săn mây Ô Quy Hồ",
-        "Check-in Cầu kính Rồng Mây",
-        "Khám phá bản Sin Suối Hồ",
-        "Trekking Tả Liên Sơn",
-        "Khám phá động Pusamcap",
-        "Tham quan cao nguyên Sìn Hồ",
-        "Khám phá động Tiên Sơn",
-        "Trải nghiệm văn hóa dân tộc vùng cao",
-        "Tham quan chợ phiên Lai Châu"
-    ],
-    [
-        "Homestay Sìn Hồ",
-        "Sin Suối Hồ Homestay",
-        "Lechateau Hotel Lai Châu",
-        "Muong Thanh Lai Chau Hotel",
-        "Homestay Tam Đường",
-        "Homestay bản Sin Suối Hồ"
-    ],
-),
-
-    
-"Sơn La": _d(
-    BAC,
-    [
-        "Mộc Châu", "Vân Hồ", "Mai Sơn",
-        "Mường La", "Quỳnh Nhai", "Thuận Châu",
-        "Bắc Yên", "Phù Yên", "Sông Mã",
-        "Yên Châu", "Sốp Cộp", "Sơn La"
-    ],
-    [
-        "Cao nguyên Mộc Châu",
-        "Đồi chè trái tim",
-        "Thác Dải Yếm",
-        "Rừng thông Bản Áng",
-        "Nhà tù Sơn La",
-        "Động Sơn Mộc Hương",
-        "Mộc Châu Island",
-        "Cầu kính Bạch Long",
-        "Thung lũng mận Nà Ka",
-        "Đỉnh Pha Luông",
-        "Ngũ động Bản Ôn",
-        "Thác Chiềng Khoa",
-        "Hồ thủy điện Sơn La",
-        "Quỳnh Nhai",
-        "Tà Xùa",
-        "Sống lưng khủng long Háng Đồng",
-        "Đỉnh Gió Tà Xùa",
-        "Đồi chè Mộc Châu"
-    ],
-    [
-        "Sữa bò Mộc Châu",
-        "Chẩm chéo",
-        "Pa pỉnh tộp",
-        "Thịt trâu gác bếp",
-        "Mận hậu Mộc Châu",
-        "Bê chao Mộc Châu",
-        "Cá hồi Mộc Châu",
-        "Nậm pịa",
-        "Nộm da trâu",
-        "Táo mèo Sơn La",
-        "Xôi ngũ sắc",
-        "Cá nướng sông Đà",
-        "Khoai sọ Thuận Châu"
-    ],
-    [
-        "Tham quan Mộc Châu Island",
-        "Trải nghiệm cầu kính Bạch Long",
-        "Lễ hội hoa mận",
-        "Hái chè tại đồi chè Mộc Châu",
-        "Khám phá rừng thông Bản Áng",
-        "Tham quan thác Dải Yếm",
-        "Trekking đỉnh Pha Luông",
-        "Khám phá thung lũng mận Nà Ka",
-        "Săn mây Tà Xùa",
-        "Trekking sống lưng khủng long Háng Đồng",
-        "Tham quan nhà tù Sơn La",
-        "Trải nghiệm văn hóa dân tộc Thái"
-    ],
-    [
-        "Homestay Bản Áng",
-        "Homestay Mộc Châu",
-        "Mộc Châu Retreat",
-        "Mường Thanh Holiday Mộc Châu",
-        "Glenda Tower Moc Chau Hotel",
-        "The Nordic Village",
-        "Pơ Mu Homestay Tà Xùa"
-    ],
-),
-
+    "Quảng Ninh": _d(
+        BAC, ["Hạ Long", "Vân Đồn", "Cô Tô", "Móng Cái", "Yên Tử",
+         "Cẩm Phả", "Bình Liêu", "Quan Lạn"],
+        ["Vịnh Hạ Long", "Động Thiên Cung", "Đảo Tuần Châu", "Hang Sửng Sốt",
+         "Yên Tử", "Vịnh Bái Tử Long", "Đảo Cô Tô", "Đảo Quan Lạn",
+         "Hang Đầu Gỗ", "Đảo Ti Tốp", "Hòn Trống Mái Hạ Long", "Bảo tàng Quảng Ninh",
+         "Núi Bài Thơ", "Chùa Ba Vàng", "Đền Cửa Ông", "Chùa Cái Bầu",
+         "Ruộng bậc thang Bình Liêu", "Mũi Sa Vĩ", "Đảo Quan Lạn - Minh Châu",
+         "Bãi đá Cầu Mỵ (Cô Tô)", "Làng chài Cửa Vạn"],
+        ["Chả mực Hạ Long", "Bún bề bề", "Sá sùng", "Ngán Vân Đồn",
+         "Bánh cuốn chả mực",
+         "Bánh gật gù Tiên Yên", "Gà đồi Tiên Yên", "Cù kỳ Hạ Long",
+         "Sam biển Quảng Yên", "Bún xào ngán", "Ruốc lỗ", "Rượu mơ Yên Tử",
+         "Nem chua Quảng Yên"],
+        ["Sun World Hạ Long", "Cáp treo Nữ Hoàng", "Du thuyền ngủ đêm",
+         "Kayak vịnh Hạ Long", "Phố đi bộ Bãi Cháy",
+         "Bãi biển Trà Cổ", "Bãi tắm Bãi Cháy", "Đảo Cái Chiên",
+         "Suối khoáng nóng Yoko Onsen Quang Hanh", "Chợ đêm Hạ Long",
+         "Leo sống lưng khủng long Bình Liêu", "Lễ hội Yên Tử"],
+        ["Vinpearl Resort & Spa Hạ Long", "Paradise Cruise",
+         "Wyndham Legend Hạ Long", "Novotel Hạ Long Bay",
+         "Legacy Yên Tử - MGallery"],
+    ),
+    "Ninh Bình": _d(
+        BAC, ["Hà Nam", "Nam Định", "Tràng An", "Tam Cốc", "Cúc Phương",
+         "Hoa Lư", "Bái Đính", "Tam Chúc"],
+        ["Tràng An", "Tam Cốc - Bích Động", "Cố đô Hoa Lư", "Chùa Bái Đính",
+         "Vườn quốc gia Cúc Phương", "Đầm Vân Long", "Hang Múa",
+         "Nhà thờ đá Phát Diệm", "Phủ Dầy", "Vườn quốc gia Xuân Thủy",
+         "Phố cổ Hoa Lư", "Thung Nham", "Tuyệt Tình Cốc (Động Am Tiên)",
+         "Chùa Tam Chúc", "Đền Trần Nam Định", "Chùa Phổ Minh", "Nhà thờ đổ Hải Lý",
+         "Chùa Địa Tạng Phi Lai", "Bảo tàng Nam Định", "Nhà thờ Phú Nhai",
+         "Đền Trần Thương"],
+        ["Dê núi Ninh Bình", "Cơm cháy Ninh Bình", "Gỏi nhệch", "Phở bò Nam Định",
+         "Chuối ngự Đại Hoàng", "Bánh cuốn Phủ Lý",
+         "Ốc núi Ninh Bình", "Miến lươn Ninh Bình", "Nem Yên Mạc", "Mắm tép Gia Viễn",
+         "Bánh xíu páo Nam Định", "Kẹo sìu châu", "Nem nắm Giao Thủy",
+         "Cá kho làng Vũ Đại", "Bánh nhãn Hải Hậu"],
+        ["Chèo thuyền Tràng An", "Đạp xe Tam Cốc", "Leo Hang Múa",
+         "Khu du lịch Tam Chúc", "Làng thêu Văn Lâm",
+         "Đầm sen Hang Múa", "Xem linh trưởng Cúc Phương", "Suối khoáng Kênh Gà",
+         "Biển Thịnh Long", "Biển Quất Lâm", "Chợ Viềng", "Làng nghề trống Đọi Tam"],
+        ["Emeralda Resort Ninh Bình", "Tam Cốc Garden Resort",
+         "Hidden Charm Ninh Bình",
+         "Vedana Resort Ninh Bình"],
+    ),
+    "Hưng Yên": _d(
+        BAC, ["Thái Bình", "Phố Hiến", "Đồng Châu", "Ecopark",
+         "Cồn Vành", "Thái Thụy"],
+        ["Phố Hiến", "Đền Đa Hòa - Chử Đồng Tử", "Văn miếu Xích Đằng",
+         "Chùa Keo", "Đền Trần Thái Bình", "Biển Đồng Châu",
+         "Làng Nôm", "Chùa Nôm", "Đền Mẫu Hưng Yên", "Chùa Chuông", "Đền Đồng Bằng",
+         "Đền Tiên La", "Nhà thờ Bác Trạch", "Khu lưu niệm Nguyễn Văn Linh",
+         "Biển Vô Cực (Thái Thụy)"],
+        ["Nhãn lồng Hưng Yên", "Gà Đông Tảo", "Chả gà Mễ Sở",
+         "Bánh cáy làng Nguyễn",
+         "Bún thang lươn Phố Hiến", "Ếch om Phượng Tường", "Tương Bần",
+         "Bánh răng bừa Văn Giang", "Canh cá Quỳnh Côi", "Bún bung Thái Bình",
+         "Bánh nghệ Thái Bình", "Gỏi nhệch Thái Thụy"],
+        ["Ecopark", "Lễ hội Chử Đồng Tử", "Khu du lịch sinh thái Đồng Châu",
+         "Làng hương Cao Thôn", "Cồn Vành", "Cồn Đen", "Làng chèo Khuốc",
+         "Rối nước làng Nguyễn", "Làng chạm bạc Đồng Xâm", "Lễ hội chùa Keo"],
+        ["Khu nghỉ dưỡng biển Đồng Châu"],
+    ),
+    "Cao Bằng": _d(
+        BAC, ["Bản Giốc", "Pác Bó", "Trùng Khánh"],
+        ["Thác Bản Giốc", "Động Ngườm Ngao", "Hồ Thang Hen",
+         "Khu di tích Pác Bó", "Núi Mắt Thần", "Phja Oắc - Phja Đén",
+         "Đèo Mã Phục", "Đèo Khau Cốc Chà", "Hồ Bản Viết",
+         "Chùa Phật tích Trúc Lâm Bản Giốc", "Rừng Trần Hưng Đạo", "Làng đá Khuổi Ky",
+         "Động Dơi (Hạ Lang)", "Đồng cỏ Ba Quáng", "Hang Pác Bó"],
+        ["Bánh cuốn Trùng Khánh", "Vịt quay 7 vị", "Hạt dẻ Trùng Khánh",
+         "Phở chua Cao Bằng",
+         "Bánh áp chao", "Bánh khảo", "Bánh trứng kiến", "Xôi trám",
+         "Lạp xưởng Cao Bằng", "Miến dong Phia Đén", "Bánh coóng phù"],
+        ["Suối Lê Nin", "Chèo bè sông Quây Sơn", "Chợ phiên Cao Bằng",
+         "Làng rèn Phúc Sen", "Làng hương Phja Thắp", "Lễ hội thác Bản Giốc",
+         "Phố đi bộ Kim Đồng", "Làng giấy bản Dìa Trên"],
+        ["Homestay Pác Bó", "Homestay Bản Giốc"],
+    ),
+    "Lạng Sơn": _d(
+        BAC, ["Mẫu Sơn", "Kỳ Lừa", "Hữu Nghị",
+         "Đồng Đăng", "Bắc Sơn"],
+        ["Chùa Tam Thanh", "Động Nhị Thanh", "Thành nhà Mạc", "Khu du lịch Mẫu Sơn",
+         "Ải Chi Lăng", "Khu du lịch Bắc Sơn",
+         "Núi Tô Thị", "Đền Kỳ Cùng", "Đền Tả Phủ", "Đền Mẫu Đồng Đăng",
+         "Cửa khẩu Hữu Nghị", "Thung lũng Bắc Sơn", "Đỉnh Nà Lay", "Hang Gió",
+         "Đồng cỏ Khau Slao (Đồng Lâm)", "Chùa Tiên - Giếng Tiên"],
+        ["Phở chua Lạng Sơn", "Vịt quay Lạng Sơn", "Khâu nhục", "Lợn quay Lạng Sơn",
+         "Mác mật",
+         "Bánh cuốn trứng Lạng Sơn", "Bánh áp chao", "Bánh cao sằng", "Na Chi Lăng",
+         "Coóng phù", "Gà sáu ngón Mẫu Sơn", "Hồng Bảo Lâm", "Rượu Mẫu Sơn"],
+        ["Chợ đêm Kỳ Lừa", "Săn mây Mẫu Sơn", "Lễ hội Lồng Tồng",
+         "Chợ Đông Kinh", "Lễ hội Kỳ Cùng - Tả Phủ", "Chợ Tân Thanh",
+         "Cắm trại Đồng Lâm", "Làng du lịch Quỳnh Sơn"],
+        ["Khu nghỉ dưỡng Mẫu Sơn"],
+    ),
+    "Điện Biên": _d(
+        BAC, ["Điện Biên Phủ", "Mường Thanh"],
+        ["Đồi A1", "Hầm Đờ Cát", "Bảo tàng Chiến thắng Điện Biên Phủ",
+         "Cánh đồng Mường Thanh", "Hồ Pá Khoang", "Thành Bản Phủ",
+         "Tượng đài Chiến thắng Điện Biên Phủ", "Sở chỉ huy Mường Phăng",
+         "Cầu Mường Thanh", "Đồi Him Lam", "Nghĩa trang liệt sĩ A1", "Đèo Pha Đin",
+         "A Pa Chải - Cực Tây", "Động Pa Thơm", "Tháp Mường Luân", "Động Xá Nhè"],
+        ["Pa pỉnh tộp", "Xôi nếp nương", "Thịt trâu gác bếp",
+         "Gạo Điện Biên",
+         "Gà đen Tủa Chùa", "Vịt om hoa chuối", "Chẩm chéo", "Rau hoa ban",
+         "Bánh khẩu xén", "Măng đắng", "Cơm lam"],
+        ["Lễ hội hoa ban", "Hồ Pá Khoang chèo thuyền", "Chợ phiên Điện Biên",
+         "Đảo hoa anh đào Pá Khoang", "Suối khoáng nóng U Va", "Suối khoáng Hua Pe",
+         "Bản văn hóa Phiêng Lơi", "Bản Mển", "Chợ phiên Tả Sìn Thàng"],
+        ["Mường Thanh Grand Điện Biên Phủ"],
+    ),
+    "Lai Châu": _d(
+        BAC, ["Sìn Hồ", "Ô Quy Hồ", "Putaleng", "Rồng Mây",
+         "Tam Đường", "Phong Thổ", "Sin Suối Hồ"],
+        ["Đèo Ô Quy Hồ", "Cầu kính Rồng Mây", "Thác Tác Tình",
+         "Đỉnh Putaleng", "Cao nguyên Sìn Hồ",
+         "Bản Sin Suối Hồ", "Thác Trái Tim", "Động Pu Sam Cáp", "Đỉnh Pu Si Lung",
+         "Đỉnh Bạch Mộc Lương Tử", "Đỉnh Tả Liên Sơn", "Bản Sì Thâu Chải",
+         "Cánh đồng Mường Than", "Đồi chè Tân Uyên", "Dinh thự Đèo Văn Long",
+         "Bản Vàng Pheo"],
+        ["Thịt trâu gác bếp", "Gà đen Sìn Hồ", "Cá hồi Tam Đường",
+         "Pa pỉnh tộp", "Xôi tím Lai Châu", "Lam nhọ", "Thịt lợn gác bếp",
+         "Nộm rau dớn", "Canh tiết lá đắng", "Rêu đá nướng", "Miến dong Bình Lư"],
+        ["Trekking Putaleng", "Săn mây Ô Quy Hồ", "Check-in Cầu kính Rồng Mây",
+         "Chợ phiên Sìn Hồ", "Chợ phiên Dào San", "Chợ đêm San Thàng",
+         "Dù lượn Putaleng", "Suối khoáng nóng Vàng Pó", "Săn mây Sin Suối Hồ"],
+        ["Homestay Sìn Hồ"],
+    ),
+    "Sơn La": _d(
+        BAC, ["Mộc Châu", "Bản Áng", "Mường La",
+         "Tà Xùa", "Bắc Yên", "Quỳnh Nhai"],
+        ["Cao nguyên Mộc Châu", "Đồi chè trái tim", "Thác Dải Yếm",
+         "Rừng thông Bản Áng", "Nhà tù Sơn La", "Động Sơn Mộc Hương",
+         "Tà Xùa", "Sống lưng khủng long Tà Xùa", "Ngũ động Bản Ôn", "Đỉnh Pha Luông",
+         "Thung lũng mận Nà Ka", "Thác Nàng Tiên", "Thủy điện Sơn La",
+         "Đồi chè Mộc Sương", "Ngọc Chiến", "Tháp Mường Và"],
+        ["Sữa bò Mộc Châu", "Chẩm chéo", "Pa pỉnh tộp", "Thịt trâu gác bếp",
+         "Mận hậu Mộc Châu",
+         "Bê chao Mộc Châu", "Cá suối Mộc Châu", "Xôi sắn", "Nậm pịa", "Khoai sọ mán",
+         "Táo mèo Bắc Yên", "Dâu tây Mộc Châu", "Cải mèo xào"],
+        ["Mộc Châu Island", "Cầu kính Bạch Long", "Lễ hội hoa mận",
+         "Happy Land Mộc Châu", "Săn mây Tà Xùa", "Suối nước nóng Ngọc Chiến",
+         "Chợ tình Mộc Châu", "Du thuyền Quỳnh Nhai", "Lễ hội Tết Độc lập Mộc Châu"],
+        ["Homestay Bản Áng", "Homestay Mộc Châu"],
+    ),
 
     # ===================== MIỀN TRUNG & TÂY NGUYÊN =====================
     "Thanh Hóa": _d(
-        TRUNG, ["Sầm Sơn", "Pù Luông", "Thành nhà Hồ"],
+        TRUNG, ["Sầm Sơn", "Pù Luông", "Thành nhà Hồ",
+         "Hải Tiến", "Bến En"],
         ["Thành nhà Hồ", "Biển Sầm Sơn", "Vườn quốc gia Bến En",
-         "Suối cá thần Cẩm Lương", "Khu di tích Lam Kinh", "Pù Luông"],
+         "Suối cá thần Cẩm Lương", "Khu di tích Lam Kinh", "Pù Luông",
+         "Cầu Hàm Rồng", "Đền Độc Cước", "Đền Bà Triệu", "Động Từ Thức", "Thác Mây",
+         "Thác Hiêu", "Đền Sòng Sơn", "Hang Con Moong", "Đảo Nghi Sơn",
+         "Khu bảo tồn Xuân Liên", "Động Bo Cúng"],
         ["Nem chua Thanh Hóa", "Bánh gai Tứ Trụ", "Bánh răng bừa",
-         "Hải sản Sầm Sơn"],
+         "Hải sản Sầm Sơn",
+         "Bánh cuốn Thanh Hóa", "Chả tôm Thanh Hóa", "Bánh khoái tép",
+         "Gỏi cá nhệch Nga Sơn", "Chè lam Phủ Quảng", "Phi cầu Sài", "Mắm tép Hà Yên",
+         "Vịt Cổ Lũng", "Bưởi Luận Văn"],
         ["FLC Sầm Sơn", "Quảng trường biển Sầm Sơn", "Hòn Trống Mái",
-         "Trekking Pù Luông"],
-        ["FLC Grand Hotel Sầm Sơn", "Pù Luông Retreat"],
+         "Trekking Pù Luông",
+         "Biển Hải Tiến", "Biển Hải Hòa", "Biển Bãi Đông", "Sun World Sầm Sơn",
+         "Chợ phiên Phố Đoàn", "Bản Đôn (Pù Luông)"],
+        ["FLC Grand Hotel Sầm Sơn", "Pù Luông Retreat",
+         "Pù Luông Eco Garden"],
     ),
     "Nghệ An": _d(
-        TRUNG, ["Vinh", "Cửa Lò", "Pù Mát"],
+        TRUNG, ["Vinh", "Cửa Lò", "Pù Mát",
+         "Nam Đàn", "Con Cuông"],
         ["Khu di tích Kim Liên (Làng Sen)", "Biển Cửa Lò", "Vườn quốc gia Pù Mát",
-         "Đảo Chè", "Thác Khe Kèm", "Đền Cuông"],
+         "Đảo Chè", "Thác Khe Kèm", "Đền Cuông",
+         "Thành cổ Vinh", "Đền thờ Vua Quang Trung (Núi Dũng Quyết)", "Đảo Hòn Ngư",
+         "Đồi chè Thanh Chương", "Đền Ông Hoàng Mười", "Truông Bồn", "Mường Lống",
+         "Thẩm Ồm", "Thác Xao Va", "Đền Cờn", "Hang Bua",
+         "Cánh đồng hoa hướng dương Nghĩa Đàn"],
         ["Cháo lươn Vinh", "Súp lươn Nghệ An", "Nhút Thanh Chương",
-         "Bánh mướt Nghệ An"],
-        ["Quảng trường Hồ Chí Minh (Vinh)", "Bãi biển Cửa Lò", "Biển Quỳnh"],
-        ["Khu nghỉ dưỡng ven biển Cửa Lò"],
+         "Bánh mướt Nghệ An",
+         "Bánh mướt lòng lợn", "Mực nháy Cửa Lò", "Cà pháo Nghệ An", "Tương Nam Đàn",
+         "Bê thui Nam Đàn", "Cam Vinh", "Bánh đa Đô Lương", "Bánh ngào"],
+        ["Quảng trường Hồ Chí Minh (Vinh)", "Bãi biển Cửa Lò", "Biển Quỳnh",
+         "Biển Diễn Thành", "Bãi Lữ", "Đi thuyền sông Giăng", "VinWonders Cửa Hội",
+         "Săn mây Mường Lống", "Lễ hội Làng Sen"],
+        ["Khu nghỉ dưỡng ven biển Cửa Lò",
+         "Bãi Lữ Resort"],
     ),
     "Hà Tĩnh": _d(
         TRUNG, ["Thiên Cầm", "Đồng Lộc", "Vũ Quang"],
         ["Ngã ba Đồng Lộc", "Chùa Hương Tích", "Biển Thiên Cầm",
-         "Khu lưu niệm Nguyễn Du", "Hồ Kẻ Gỗ", "Vườn quốc gia Vũ Quang"],
-        ["Kẹo cu đơ", "Mực nhảy Vũng Áng", "Cam bù Hương Sơn"],
-        ["Chèo thuyền hồ Kẻ Gỗ", "Biển Xuân Thành", "Biển Thiên Cầm"],
+         "Khu lưu niệm Nguyễn Du", "Hồ Kẻ Gỗ", "Vườn quốc gia Vũ Quang",
+         "Đèo Ngang", "Đền Chợ Củi", "Đền Bà Hải (Chế Thắng phu nhân)",
+         "Khu lưu niệm Hà Huy Tập", "Khu lưu niệm Trần Phú", "Mộ Hải Thượng Lãn Ông",
+         "Thác Vũ Môn", "Làng cổ Trường Lưu", "Hải đăng Kỳ Lợi", "Đồi chè Tây Sơn"],
+        ["Kẹo cu đơ", "Mực nhảy Vũng Áng", "Cam bù Hương Sơn",
+         "Bún bò Đò Trai", "Ram bánh mướt", "Bánh bèo Hà Tĩnh", "Gỏi cá đục",
+         "Bưởi Phúc Trạch", "Hến sông La", "Bánh gai Đức Yên", "Nhung hươu Hương Sơn"],
+        ["Chèo thuyền hồ Kẻ Gỗ", "Biển Xuân Thành", "Biển Thiên Cầm",
+         "Biển Thạch Hải", "Biển Lộc Hà", "Biển Kỳ Xuân", "Suối nước nóng Sơn Kim",
+         "Nghe ví giặm sông La"],
         ["Khu nghỉ dưỡng biển Thiên Cầm"],
     ),
     "Quảng Trị": _d(
-        TRUNG, ["Quảng Bình", "Phong Nha", "Đồng Hới", "Kẻ Bàng", "Sơn Đoòng"],
+        TRUNG, ["Quảng Bình", "Phong Nha", "Đồng Hới", "Kẻ Bàng", "Sơn Đoòng",
+         "Đông Hà", "Khe Sanh", "Tân Hóa"],
         ["Động Phong Nha", "Động Thiên Đường", "Hang Sơn Đoòng",
          "Thành cổ Quảng Trị", "Địa đạo Vịnh Mốc",
-         "Cầu Hiền Lương - sông Bến Hải", "Biển Nhật Lệ"],
-        ["Cháo canh Quảng Bình", "Bánh ướt Đông Hà", "Bánh xèo Quảng Bình"],
+         "Cầu Hiền Lương - sông Bến Hải", "Biển Nhật Lệ",
+         "Hang Én", "Hang Va", "Động Tiên Sơn", "Vũng Chùa - Đảo Yến",
+         "Mộ Đại tướng Võ Nguyên Giáp", "Quảng Bình Quan", "Tượng đài Mẹ Suốt",
+         "Nghĩa trang liệt sĩ Trường Sơn", "Nghĩa trang Đường 9", "Nhà tù Lao Bảo",
+         "Sân bay Tà Cơn", "Thánh địa La Vang", "Đảo Cồn Cỏ", "Đồi cát Quang Phú",
+         "Suối Bang", "Hệ thống hang động Tú Làn"],
+        ["Cháo canh Quảng Bình", "Bánh ướt Đông Hà", "Bánh xèo Quảng Bình",
+         "Cháo bột cá lóc Hải Lăng", "Bánh lọc bột sắn", "Bún hến Mai Xá",
+         "Khoai deo Quảng Bình", "Lẩu cá khoai", "Gà nướng Phong Nha",
+         "Bánh khoái Đồng Hới", "Nem chợ Sãi", "Cà phê Khe Sanh"],
         ["Hang Tối - Sông Chày", "Suối nước Moọc", "Biển Đá Nhảy",
-         "Biển Cửa Việt"],
+         "Biển Cửa Việt",
+         "Biển Cửa Tùng", "Biển Mỹ Thủy", "Trượt cát Quang Phú", "Zipline Sông Chày",
+         "Trekking Tú Làn", "Ozo Treetop Park", "Săn mây Hướng Phùng", "Thác Tà Puồng"],
         ["Phong Nha Farmstay", "Chày Lập Farmstay", "Sun Spa Resort Đồng Hới"],
     ),
     "Huế": _d(
-        TRUNG, ["Thừa Thiên Huế", "Lăng Cô", "Sông Hương"],
+        TRUNG, ["Thừa Thiên Huế", "Lăng Cô", "Sông Hương",
+         "Phú Bài", "Bạch Mã", "Tam Giang"],
         ["Đại Nội Huế", "Chùa Thiên Mụ", "Lăng Khải Định", "Lăng Tự Đức",
-         "Cầu Trường Tiền", "Sông Hương", "Đầm Lập An"],
+         "Cầu Trường Tiền", "Sông Hương", "Đầm Lập An",
+         "Lăng Minh Mạng", "Lăng Gia Long", "Điện Hòn Chén", "Chùa Từ Hiếu",
+         "Chùa Từ Đàm", "Đồi Vọng Cảnh", "Bảo tàng Cổ vật Cung đình Huế",
+         "Đàn Nam Giao", "Trường Quốc học Huế", "Vườn quốc gia Bạch Mã",
+         "Phá Tam Giang", "Làng cổ Phước Tích", "Nhà vườn An Hiên",
+         "Cầu ngói Thanh Toàn", "Đèo Hải Vân", "Huyền Không Sơn Thượng", "Hồ Truồi"],
         ["Bún bò Huế", "Bánh bèo - nậm - lọc", "Cơm hến", "Chè Huế",
-         "Bánh khoái"],
+         "Bánh khoái",
+         "Bún thịt nướng Huế", "Nem lụi", "Bánh canh cua Huế", "Bánh ép Huế",
+         "Cơm âm phủ", "Bánh ram ít", "Vả trộn", "Mè xửng", "Tôm chua Huế",
+         "Chè bột lọc heo quay", "Cà phê muối"],
         ["Nghe ca Huế trên sông Hương", "Chợ Đông Ba", "Biển Thuận An",
-         "Suối khoáng nóng Thanh Tân"],
+         "Suối khoáng nóng Thanh Tân",
+         "Phố đi bộ Nguyễn Đình Chiểu", "Phố Tây Huế", "Festival Huế",
+         "Làng hương Thủy Xuân", "Làng hoa giấy Thanh Tiên", "Biển Lăng Cô", "Suối Voi",
+         "Rừng ngập mặn Rú Chá", "Hoàng hôn đầm Chuồn"],
         ["Azerai La Residence", "Banyan Tree Lăng Cô", "Angsana Lăng Cô",
-         "Vedana Lagoon Resort & Spa"],
+         "Vedana Lagoon Resort & Spa",
+         "Pilgrimage Village", "Laguna Lăng Cô"],
     ),
     "Đà Nẵng": _d(
-        TRUNG, ["Quảng Nam", "Hội An", "Mỹ Sơn", "Cù Lao Chàm", "Sơn Trà"],
+        TRUNG, ["Quảng Nam", "Hội An", "Mỹ Sơn", "Cù Lao Chàm", "Sơn Trà",
+         "Tam Kỳ", "Bà Nà"],
         ["Cầu Rồng", "Bà Nà Hills", "Bãi biển Mỹ Khê", "Ngũ Hành Sơn",
-         "Phố cổ Hội An", "Thánh địa Mỹ Sơn", "Bán đảo Sơn Trà", "Cù Lao Chàm"],
+         "Phố cổ Hội An", "Thánh địa Mỹ Sơn", "Bán đảo Sơn Trà", "Cù Lao Chàm",
+         "Chùa Linh Ứng Sơn Trà", "Bảo tàng Điêu khắc Chăm", "Đèo Hải Vân",
+         "Hải Vân Quan", "Nhà thờ Con Gà", "Đỉnh Bàn Cờ", "Chùa Cầu",
+         "Hội quán Phúc Kiến", "Nhà cổ Tấn Ký", "Rừng dừa Bảy Mẫu", "Tượng đài Mẹ Thứ",
+         "Địa đạo Kỳ Anh", "Hồ Phú Ninh", "Bãi Rạng", "Rạn Nam Ô",
+         "Làng bích họa Tam Thanh", "Tháp Chăm Khương Mỹ"],
         ["Mì Quảng", "Bánh xèo", "Bánh tráng cuốn thịt heo", "Cao lầu Hội An",
-         "Cơm gà Hội An", "Bánh mì Phượng"],
+         "Cơm gà Hội An", "Bánh mì Phượng",
+         "Bún chả cá Đà Nẵng", "Bún mắm nêm", "Bánh bao bánh vạc", "Hoành thánh Hội An",
+         "Hến xào xúc bánh tráng", "Bê thui Cầu Mống", "Cơm gà Tam Kỳ", "Bánh đập",
+         "Gỏi cá Nam Ô", "Kem bơ", "Chè bắp Hội An"],
         ["Asia Park", "Công viên nước Núi Thần Tài", "Cầu Vàng",
-         "Cầu Tình Yêu", "Chợ đêm Hội An", "Thả đèn hoa đăng sông Hoài"],
+         "Cầu Tình Yêu", "Chợ đêm Hội An", "Thả đèn hoa đăng sông Hoài",
+         "Chợ Hàn", "Chợ Cồn", "Chợ đêm Sơn Trà", "Cầu sông Hàn", "Bãi biển Non Nước",
+         "Bãi biển An Bàng", "Biển Cửa Đại", "Làng rau Trà Quế", "Làng gốm Thanh Hà",
+         "Làng mộc Kim Bồng", "Show Ký ức Hội An", "VinWonders Nam Hội An",
+         "Khu du lịch Hòa Phú Thành", "Đi thuyền thúng Cẩm Thanh",
+         "Suối khoáng Phước Nhơn"],
         ["Furama Resort Đà Nẵng", "InterContinental Danang Sun Peninsula",
          "TIA Wellness Resort", "Hyatt Regency Danang Resort",
-         "Four Seasons Resort The Nam Hải", "Anantara Hội An"],
+         "Four Seasons Resort The Nam Hải", "Anantara Hội An",
+         "Naman Retreat", "Pullman Danang Beach Resort", "Victoria Hội An Beach Resort",
+         "Hoiana Resort"],
     ),
     "Quảng Ngãi": _d(
-        TRUNG, ["Kon Tum", "Lý Sơn", "Măng Đen", "Sơn Mỹ"],
+        TRUNG, ["Kon Tum", "Lý Sơn", "Măng Đen", "Sơn Mỹ",
+         "Sa Huỳnh", "Ngọc Hồi"],
         ["Đảo Lý Sơn", "Thiên Ấn niêm hà", "Khu chứng tích Sơn Mỹ",
          "Cổng Tò Vò", "Nhà rông Kon Tum", "Cầu treo Kon Klor",
-         "Khu du lịch Măng Đen"],
-        ["Don Quảng Ngãi", "Cá bống sông Trà", "Tỏi Lý Sơn", "Gà nướng cơm lam"],
-        ["Rừng thông Măng Đen", "Hồ Đăk Ke", "Lặn ngắm san hô Lý Sơn"],
+         "Khu du lịch Măng Đen",
+         "Đỉnh Thới Lới", "Hang Câu", "Chùa Hang Lý Sơn", "Đảo Bé (An Bình)",
+         "Gành Yến", "Mũi Ba Làng An", "Bệnh xá Đặng Thùy Trâm", "Thành cổ Châu Sa",
+         "Nhà thờ gỗ Kon Tum", "Tòa Giám mục Kon Tum", "Ngục Kon Tum",
+         "Cột mốc ba biên Bờ Y", "Chùa Khánh Lâm", "Làng Kon K'Tu", "Núi Ngọc Linh"],
+        ["Don Quảng Ngãi", "Cá bống sông Trà", "Tỏi Lý Sơn", "Gà nướng cơm lam",
+         "Ram bắp Quảng Ngãi", "Kẹo gương", "Kẹo mạch nha", "Gỏi tỏi Lý Sơn",
+         "Cua huỳnh đế", "Gỏi lá Kon Tum", "Cá niên nướng", "Quế Trà Bồng"],
+        ["Rừng thông Măng Đen", "Hồ Đăk Ke", "Lặn ngắm san hô Lý Sơn",
+         "Bãi biển Mỹ Khê (Quảng Ngãi)", "Biển Sa Huỳnh", "Thác Pa Sỹ",
+         "Thác Trắng Minh Long", "Suối Chí", "Lễ hội Khao lề thế lính Hoàng Sa"],
         ["Homestay Lý Sơn", "Khu nghỉ dưỡng Măng Đen"],
     ),
     "Gia Lai": _d(
-        TRUNG, ["Bình Định", "Quy Nhơn", "Pleiku", "Biển Hồ"],
+        TRUNG, ["Bình Định", "Quy Nhơn", "Pleiku", "Biển Hồ",
+         "Nhơn Lý", "Tây Sơn"],
         ["Eo Gió", "Kỳ Co", "Tháp Đôi", "Ghềnh Ráng Tiên Sa", "Biển Hồ (Pleiku)",
-         "Thác Phú Cường", "Núi lửa Chư Đăng Ya", "Tháp Bánh Ít"],
+         "Thác Phú Cường", "Núi lửa Chư Đăng Ya", "Tháp Bánh Ít",
+         "Tháp Dương Long", "Tháp Cánh Tiên", "Thành Hoàng Đế", "Bảo tàng Quang Trung",
+         "Trung tâm ICISE", "Nhà thờ Chính tòa Quy Nhơn", "Mộ Hàn Mặc Tử",
+         "Cù Lao Xanh", "Hầm Hô", "Chùa Thiên Hưng", "Nhà lao Pleiku",
+         "Chùa Minh Thành", "Vườn quốc gia Kon Ka Kinh", "Thác K50 (Hang Én)",
+         "Hàng thông trăm tuổi", "Biển hồ Chè"],
         ["Bún chả cá Quy Nhơn", "Bánh xèo tôm nhảy", "Nem chợ Huyện",
-         "Bánh ít lá gai", "Phở khô Gia Lai"],
+         "Bánh ít lá gai", "Phở khô Gia Lai",
+         "Bánh hỏi cháo lòng", "Bún rạm Phù Mỹ", "Bún tôm Châu Trúc", "Tré Bình Định",
+         "Rượu Bàu Đá", "Bánh hồng Tam Quan", "Bún mắm cua Pleiku",
+         "Bò một nắng muối kiến vàng", "Gà nướng sa lửa", "Cà phê Pleiku"],
         ["Bãi Xép", "Hòn Khô", "Quảng trường Đại Đoàn Kết (Pleiku)",
-         "Lặn ngắm san hô Kỳ Co"],
+         "Lặn ngắm san hô Kỳ Co",
+         "Bãi biển Quy Nhơn", "Đồi cát Phương Mai", "Biển Trung Lương",
+         "Làng chài Nhơn Lý", "FLC Zoo Safari", "Xem võ cổ truyền Bình Định",
+         "Chợ đêm Quy Nhơn", "Lễ hội Cồng chiêng Gia Lai"],
         ["Anantara Quy Nhơn Villas", "AVANI Quy Nhơn Resort", "Casa Marina Resort",
          "FLC Luxury Resort Quy Nhơn"],
     ),
     "Khánh Hòa": _d(
-        TRUNG, ["Nha Trang", "Ninh Thuận", "Phan Rang", "Cam Ranh", "Vĩnh Hy"],
+        TRUNG, ["Nha Trang", "Ninh Thuận", "Phan Rang", "Cam Ranh", "Vĩnh Hy",
+         "Ninh Chữ", "Bình Ba", "Diên Khánh"],
         ["Tháp Bà Ponagar", "Hòn Mun", "Bãi biển Nha Trang", "Vịnh Vĩnh Hy",
          "Vườn quốc gia Núi Chúa", "Tháp Po Klong Garai", "Đồi cát Nam Cương",
-         "Hang Rái"],
+         "Hang Rái",
+         "Chùa Long Sơn", "Nhà thờ Núi Nha Trang", "Viện Hải dương học", "Hòn Chồng",
+         "Hòn Tằm", "Đảo Bình Ba", "Đảo Bình Hưng", "Đảo Điệp Sơn",
+         "Mũi Đôi - Cực Đông", "Vịnh Vân Phong", "Tháp Hòa Lai", "Tháp Po Rome",
+         "Đồng cừu An Hòa", "Bảo tàng Yersin", "Vườn quốc gia Phước Bình",
+         "Thành cổ Diên Khánh"],
         ["Nem nướng Ninh Hòa", "Bún chả cá", "Bánh căn", "Bún sứa",
-         "Nho Ninh Thuận", "Cừu nướng Ninh Thuận"],
+         "Nho Ninh Thuận", "Cừu nướng Ninh Thuận",
+         "Bánh xèo mực Nha Trang", "Bún cá Nha Trang", "Bánh ướt Diên Khánh",
+         "Tôm hùm Bình Ba", "Yến sào Khánh Hòa", "Bò nướng Lạc Cảnh",
+         "Bánh canh chả cá Phan Rang", "Cơm gà Phan Rang", "Gỏi cá mai",
+         "Dông cát nướng", "Táo Ninh Thuận"],
         ["Vinpearl Land Nha Trang", "Tắm bùn khoáng Tháp Bà", "I-Resort",
-         "Lặn biển Hòn Mun", "Dù lượn trên biển"],
+         "Lặn biển Hòn Mun", "Dù lượn trên biển",
+         "Bãi Dài Cam Ranh", "Biển Dốc Lết", "Biển Ninh Chữ", "Biển Cà Ná",
+         "Biển Bình Tiên", "Bãi Nhũ Tiên", "Hòn Lao (Đảo Khỉ)", "Suối Ba Hồ",
+         "Thác Yang Bay", "Suối Hoa Lan", "Chợ Đầm", "Làng gốm Bàu Trúc",
+         "Làng dệt Mỹ Nghiệp", "Vườn nho Ba Mọi", "Lướt ván diều Mỹ Hòa",
+         "Cánh đồng muối Hòn Khói"],
         ["Vinpearl Resort Nha Trang", "Amiana Resort", "Six Senses Ninh Vân Bay",
-         "Alma Resort Cam Ranh"],
+         "Alma Resort Cam Ranh",
+         "Mia Resort Nha Trang", "Amanoi Vĩnh Hy", "Fusion Resort Cam Ranh"],
     ),
     "Lâm Đồng": _d(
         TRUNG, ["Đà Lạt", "Bình Thuận", "Phan Thiết", "Mũi Né", "Đắk Nông",
-                "Gia Nghĩa"],
+                "Gia Nghĩa",
+         "Bảo Lộc", "Lạc Dương", "Phú Quý", "Tà Đùng"],
         ["Hồ Xuân Hương", "Thung lũng Tình Yêu", "Dinh Bảo Đại", "Chợ Đà Lạt",
          "Đồi chè Cầu Đất", "Thác Datanla", "Đồi cát Mũi Né", "Suối Tiên Mũi Né",
          "Tháp Chàm Pôshanu", "Công viên địa chất Đắk Nông", "Thác Dray Sap",
-         "Hải đăng Kê Gà"],
+         "Hải đăng Kê Gà",
+         "Ga Đà Lạt", "Nhà thờ Con Gà Đà Lạt", "Nhà thờ Domaine de Marie",
+         "Chùa Linh Phước", "Thiền viện Trúc Lâm Đà Lạt", "Đỉnh Langbiang",
+         "Hồ Tuyền Lâm", "Hồ Than Thở", "Biệt thự Hằng Nga (Crazy House)", "Thác Prenn",
+         "Thác Pongour", "Thác Voi", "Chùa Linh Ẩn", "Vườn quốc gia Bidoup - Núi Bà",
+         "Bàu Trắng", "Đảo Phú Quý", "Núi Tà Cú", "Trường Dục Thanh",
+         "Hòn Bà - Dinh Thầy Thím", "Cổ Thạch (Bãi đá bảy màu)", "Hồ Tà Đùng",
+         "Vườn quốc gia Tà Đùng", "Hang động núi lửa Krông Nô"],
         ["Bánh căn", "Bánh mì xíu mại", "Lẩu gà lá é", "Bánh ướt lòng gà",
-         "Nem nướng Bà Hùng", "Lẩu thả Phan Thiết"],
+         "Nem nướng Bà Hùng", "Lẩu thả Phan Thiết",
+         "Bánh tráng nướng Đà Lạt", "Sữa đậu nành Đà Lạt", "Kem bơ Đà Lạt",
+         "Lẩu bò Ba Toa", "Atisô Đà Lạt", "Dâu tây Đà Lạt", "Cà phê chồn",
+         "Mì Quảng Phan Thiết", "Bánh rế Phan Thiết", "Bánh quai vạc Phan Thiết",
+         "Dông nướng Mũi Né", "Thanh long Bình Thuận", "Cá lăng sông Sêrêpôk"],
         ["Làng Cù Lần", "Máng trượt Datanla", "Quảng trường Lâm Viên",
-         "Trượt cát Mũi Né", "Lướt ván diều Mũi Né"],
+         "Trượt cát Mũi Né", "Lướt ván diều Mũi Né",
+         "Vườn hoa thành phố Đà Lạt", "Chợ đêm Đà Lạt", "Cáp treo Đà Lạt",
+         "Đường hầm Đất Sét", "Săn mây Cầu Đất", "Làng hoa Vạn Thành",
+         "Fresh Garden Đà Lạt", "Đồi Mộng Mơ", "Làng chài Mũi Né", "Bãi biển Đồi Dương",
+         "NovaWorld Phan Thiết", "Trekking Tà Năng - Phan Dũng",
+         "Lễ hội Nghinh Ông Phan Thiết"],
         ["Ana Mandara Villas Dalat", "Dalat Palace Heritage Hotel",
          "Terracotta Hotel & Resort", "Pandanus Resort Mũi Né",
-         "Sea Links Beach Hotel"],
+         "Sea Links Beach Hotel",
+         "Azerai Kê Gà Bay", "Edensee Lake Resort"],
     ),
     "Đắk Lắk": _d(
-        TRUNG, ["Phú Yên", "Buôn Ma Thuột", "Tuy Hòa", "Hồ Lắk", "Buôn Đôn"],
+        TRUNG, ["Phú Yên", "Buôn Ma Thuột", "Tuy Hòa", "Hồ Lắk", "Buôn Đôn",
+         "Sông Cầu", "Gành Đá Đĩa", "Yok Đôn"],
         ["Buôn Đôn", "Thác Dray Nur", "Hồ Lắk", "Bảo tàng Thế giới Cà phê",
-         "Gành Đá Đĩa", "Mũi Điện (Đại Lãnh)", "Bãi Xép Phú Yên", "Vịnh Xuân Đài"],
+         "Gành Đá Đĩa", "Mũi Điện (Đại Lãnh)", "Bãi Xép Phú Yên", "Vịnh Xuân Đài",
+         "Vườn quốc gia Yok Đôn", "Vườn quốc gia Chư Yang Sin", "Thác Krông Kmar",
+         "Buôn Ako Dhong", "Nhà đày Buôn Ma Thuột", "Bảo tàng Đắk Lắk",
+         "Chùa Sắc tứ Khải Đoan", "Tháp Yang Prong", "Hồ Ea Kao", "Đồi Cư H'lăm",
+         "Tháp Nhạn", "Nhà thờ Mằng Lăng", "Hòn Yến", "Đập Đồng Cam", "Đầm Cù Mông",
+         "Hải đăng Gành Đèn", "Núi Đá Bia", "Vũng Rô"],
         ["Cà phê Buôn Ma Thuột", "Cơm lam gà nướng", "Mắt cá ngừ đại dương",
-         "Bánh hỏi lòng heo", "Sò huyết Ô Loan"],
-        ["Lễ hội Cà phê Buôn Ma Thuột", "Đầm Ô Loan", "Bãi Môn"],
+         "Bánh hỏi lòng heo", "Sò huyết Ô Loan",
+         "Bún đỏ Buôn Ma Thuột", "Bún chìa", "Bò nhúng me", "Cà đắng",
+         "Bánh ướt chồng đĩa", "Lẩu rau rừng", "Bún cá ngừ Tuy Hòa",
+         "Bò một nắng Phú Yên", "Cơm gà Tuy Hòa", "Bánh căn Phú Yên",
+         "Tôm hùm Sông Cầu", "Ghẹ Sông Cầu"],
+        ["Lễ hội Cà phê Buôn Ma Thuột", "Đầm Ô Loan", "Bãi Môn",
+         "Đi thuyền độc mộc Hồ Lắk", "Làng cà phê Trung Nguyên", "Bãi biển Tuy Hòa",
+         "Biển Long Thủy", "Hòn Nưa", "Cao nguyên Vân Hòa", "Suối khoáng Triêm Đức",
+         "Quảng trường Nghinh Phong", "Đón bình minh Mũi Điện"],
         ["Lak Resort", "Lak Tented Camp"],
     ),
 
     # ===================== MIỀN NAM =====================
     "Hồ Chí Minh": _d(
         NAM, ["Sài Gòn", "Bình Dương", "Bà Rịa - Vũng Tàu", "Vũng Tàu",
-              "Côn Đảo", "Hồ Tràm"],
+              "Côn Đảo", "Hồ Tràm",
+         "Cần Giờ", "Củ Chi", "Thủ Dầu Một", "Long Hải"],
         ["Dinh Độc Lập", "Chợ Bến Thành", "Nhà thờ Đức Bà",
          "Bitexco Financial Tower", "Bảo tàng Chứng tích Chiến tranh",
          "Bưu điện Trung tâm Sài Gòn", "Địa đạo Củ Chi",
-         "Tượng Chúa Kitô Vũng Tàu", "Nhà tù Côn Đảo", "Bạch Dinh"],
+         "Tượng Chúa Kitô Vũng Tàu", "Nhà tù Côn Đảo", "Bạch Dinh",
+         "Bến Nhà Rồng", "Nhà hát Thành phố", "Bảo tàng Lịch sử Việt Nam",
+         "Bảo tàng Mỹ thuật TP.HCM", "Chùa Ngọc Hoàng", "Chùa Vĩnh Nghiêm",
+         "Chùa Bà Thiên Hậu", "Nhà thờ Tân Định", "Hồ Con Rùa",
+         "Chung cư 42 Nguyễn Huệ", "Chợ Lớn", "Rừng ngập mặn Cần Giờ", "Chùa Bửu Long",
+         "Chùa Bà Thiên Hậu Bình Dương", "Nhà tù Phú Lợi", "Hải đăng Vũng Tàu",
+         "Thích Ca Phật Đài", "Niết Bàn Tịnh Xá", "Nghĩa trang Hàng Dương",
+         "Vườn quốc gia Côn Đảo", "Khu bảo tồn Bình Châu - Phước Bửu", "Núi Thị Vải",
+         "Địa đạo Long Phước"],
         ["Bánh mì Huỳnh Hoa", "Phở Lệ", "Cơm tấm Sài Gòn", "Bánh xèo 46A",
-         "Hủ tiếu Nam Vang", "Bánh khọt Vũng Tàu", "Lẩu cá đuối Vũng Tàu"],
+         "Hủ tiếu Nam Vang", "Bánh khọt Vũng Tàu", "Lẩu cá đuối Vũng Tàu",
+         "Bún riêu Sài Gòn", "Bột chiên", "Phá lấu", "Gỏi cuốn", "Súp cua",
+         "Ốc Sài Gòn", "Bò kho", "Cà phê vợt", "Sủi cảo Hà Tôn Quyền", "Cơm gà xối mỡ",
+         "Bánh tráng trộn", "Bánh bèo bì Bình Dương", "Gỏi gà măng cụt Lái Thiêu",
+         "Bánh bông lan trứng muối Vũng Tàu", "Bánh canh Long Hương",
+         "Mứt hạt bàng Côn Đảo", "Hải sản Cần Giờ"],
         ["Landmark 81", "Suối Tiên", "Phố đi bộ Nguyễn Huệ", "Đầm Sen",
-         "Thảo Cầm Viên Sài Gòn", "Đại Nam Văn Hiến"],
+         "Thảo Cầm Viên Sài Gòn", "Đại Nam Văn Hiến",
+         "Phố Tây Bùi Viện", "Bến Bạch Đằng", "Buýt sông Sài Gòn",
+         "Tuyến metro Bến Thành - Suối Tiên", "Đường sách Nguyễn Văn Bình",
+         "Múa rối nước Rồng Vàng", "Phố ẩm thực Hồ Thị Kỷ", "Phố đi bộ Hồ Bán Nguyệt",
+         "Vườn trái cây Lái Thiêu", "Làng gốm Bình Dương", "Làng tre Phú An",
+         "Bãi Sau Vũng Tàu", "Bãi Trước Vũng Tàu", "Khu du lịch Hồ Mây",
+         "Biển Long Hải", "Biển Hồ Cốc", "Suối khoáng nóng Bình Châu", "Bãi Đầm Trầu",
+         "Đảo Khỉ Cần Giờ", "Lặn biển Côn Đảo"],
         ["Rex Hotel", "Caravelle Saigon", "Park Hyatt Saigon",
-         "The Grand Hồ Tràm", "Six Senses Côn Đảo"],
+         "The Grand Hồ Tràm", "Six Senses Côn Đảo",
+         "Hotel Majestic Saigon", "The Reverie Saigon", "Pullman Vũng Tàu",
+         "Meliá Hồ Tràm"],
     ),
     "Cần Thơ": _d(
-        NAM, ["Sóc Trăng", "Hậu Giang", "Ninh Kiều", "Cái Răng"],
+        NAM, ["Sóc Trăng", "Hậu Giang", "Ninh Kiều", "Cái Răng",
+         "Vĩnh Châu", "Vị Thanh", "Ngã Bảy"],
         ["Bến Ninh Kiều", "Chợ nổi Cái Răng", "Nhà cổ Bình Thủy", "Chùa Ông",
          "Thiền viện Trúc Lâm Phương Nam", "Chùa Dơi (Sóc Trăng)",
-         "Chợ nổi Ngã Bảy", "Khu bảo tồn Lung Ngọc Hoàng"],
+         "Chợ nổi Ngã Bảy", "Khu bảo tồn Lung Ngọc Hoàng",
+         "Chùa Pôthi Somrôn", "Đình Bình Thủy", "Khám lớn Cần Thơ", "Bảo tàng Cần Thơ",
+         "Cầu Cần Thơ", "Cồn Sơn", "Chùa Đất Sét", "Chùa Chén Kiểu", "Chùa Kh'leang",
+         "Chùa Som Rong", "Cù lao Dung", "Đền thờ Bác Hồ Long Mỹ",
+         "Căn cứ Tỉnh ủy Cần Thơ"],
         ["Lẩu mắm", "Bánh cống Sóc Trăng", "Bún nước lèo Sóc Trăng",
-         "Bánh pía Sóc Trăng", "Nem nướng Cái Răng"],
+         "Bánh pía Sóc Trăng", "Nem nướng Cái Răng",
+         "Bánh xèo Cần Thơ", "Bánh tét lá cẩm", "Vịt nấu chao",
+         "Bánh hỏi heo quay Phong Điền", "Ốc nướng tiêu xanh",
+         "Chả cá thát lát Hậu Giang", "Bún gỏi dà", "Hủ tiếu cà ri",
+         "Bò nướng ngói Mỹ Xuyên", "Rượu mận Sáu Tia", "Dâu Hạ Châu"],
         ["Vườn cò Bằng Lăng", "Du thuyền sông Hậu", "Làng du lịch Mỹ Khánh",
-         "Chợ đêm Ninh Kiều"],
+         "Chợ đêm Ninh Kiều",
+         "Cầu đi bộ Ninh Kiều", "Chợ cổ Cần Thơ", "Lò hủ tiếu Sáu Hoài",
+         "Vườn trái cây Phong Điền", "Ông Đề Mekong Ecolodge",
+         "Lễ hội Oóc Om Bóc - Đua ghe ngo", "Biển Mỏ Ó", "Hồ Nước Ngọt",
+         "Công viên Kittyd & Minnied", "Kênh xáng Xà No"],
         ["Victoria Cần Thơ Resort", "Azerai Cần Thơ",
-         "Mường Thanh Luxury Cần Thơ"],
+         "Mường Thanh Luxury Cần Thơ",
+         "Cồn Khương Resort"],
     ),
     "Đồng Nai": _d(
-        NAM, ["Bình Phước", "Biên Hòa", "Cát Tiên", "Trị An", "Bà Rá"],
+        NAM, ["Bình Phước", "Biên Hòa", "Cát Tiên", "Trị An", "Bà Rá",
+         "Long Khánh", "Nhơn Trạch", "Đồng Xoài", "Bù Gia Mập"],
         ["Vườn quốc gia Cát Tiên", "Khu du lịch Bửu Long", "Văn miếu Trấn Biên",
-         "Núi Bà Rá", "Hồ Trị An", "Chiến khu Đ"],
-        ["Bưởi Tân Triều", "Cá lăng Trị An", "Hạt điều Bình Phước"],
-        ["Thác Giang Điền", "Chèo thuyền hồ Trị An", "Làng bưởi Tân Triều"],
+         "Núi Bà Rá", "Hồ Trị An", "Chiến khu Đ",
+         "Núi Chứa Chan", "Đảo Ó - Đồng Trường", "Chùa Ông Biên Hòa",
+         "Nhà thờ Tân Triều", "Mộ cổ Hàng Gòn", "Đá Ba Chồng",
+         "Đền thờ Nguyễn Hữu Cảnh", "Thác Mai - Bàu Nước Sôi",
+         "Vườn quốc gia Bù Gia Mập", "Sóc Bom Bo", "Trảng cỏ Bù Lạch",
+         "Căn cứ Tà Thiết", "Nhà giao tế Lộc Ninh", "Hồ Suối Lam"],
+        ["Bưởi Tân Triều", "Cá lăng Trị An", "Hạt điều Bình Phước",
+         "Gỏi cá Biên Hòa", "Lẩu lá khổ qua rừng", "Gà nướng cơm lam Bom Bo",
+         "Chôm chôm Long Khánh", "Sầu riêng Long Khánh", "Canh thụt",
+         "Rượu cần S'tiêng", "Dế chiên giòn", "Heo thả rông nướng"],
+        ["Thác Giang Điền", "Chèo thuyền hồ Trị An", "Làng bưởi Tân Triều",
+         "Khu du lịch Vườn Xoài", "Suối Mơ", "Thác Đá Hàn", "Khu du lịch Bò Cạp Vàng",
+         "Làng gốm Biên Hòa", "Cắm trại hồ Trị An", "Vườn trái cây Long Khánh",
+         "Xem thú đêm Nam Cát Tiên", "Thác Đứng (Bù Đăng)", "Cáp treo núi Chứa Chan"],
         ["Khu sinh thái Cát Tiên"],
     ),
     "Tây Ninh": _d(
-        NAM, ["Long An", "Núi Bà Đen", "Đồng Tháp Mười", "Dầu Tiếng"],
+        NAM, ["Long An", "Núi Bà Đen", "Đồng Tháp Mười", "Dầu Tiếng",
+         "Tân An", "Trảng Bàng", "Mộc Bài"],
         ["Núi Bà Đen", "Tòa thánh Cao Đài", "Hồ Dầu Tiếng",
-         "Vườn quốc gia Lò Gò - Xa Mát", "Khu đất ngập nước Láng Sen"],
+         "Vườn quốc gia Lò Gò - Xa Mát", "Khu đất ngập nước Láng Sen",
+         "Căn cứ Trung ương Cục miền Nam", "Địa đạo An Thới", "Chùa Gò Kén",
+         "Tháp Chót Mạt", "Tháp Bình Thạnh", "Tượng Phật Bà Tây Bổ Đà Sơn",
+         "Cửa khẩu Mộc Bài", "Làng nổi Tân Lập", "Nhà Trăm Cột",
+         "Làng cổ Phước Lộc Thọ", "Chùa Tôn Thạnh", "Di tích Bình Tả",
+         "Lăng Nguyễn Huỳnh Đức", "Vàm Nhựt Tảo"],
         ["Bánh tráng phơi sương", "Bánh canh Trảng Bàng", "Muối tôm Tây Ninh",
-         "Bò tơ Tây Ninh"],
-        ["Cáp treo Núi Bà Đen", "Sun World Núi Bà Đen", "Khu du lịch Ma Thiên Lãnh"],
+         "Bò tơ Tây Ninh",
+         "Bánh canh ghẹ Tây Ninh", "Ốc xu núi Bà Đen", "Mãng cầu Bà Đen", "Bò lá trốp",
+         "Nem bưởi Tây Ninh", "Canh chua cá chốt", "Lạp xưởng Cần Đước",
+         "Thanh long Châu Thành", "Rượu đế Gò Đen", "Dưa hấu Long Trì"],
+        ["Cáp treo Núi Bà Đen", "Sun World Núi Bà Đen", "Khu du lịch Ma Thiên Lãnh",
+         "Chợ Long Hoa", "Hội Yến Diêu Trì Cung", "Hội xuân Núi Bà",
+         "Làng nghề bánh tráng Trảng Bàng", "Chèo xuồng rừng tràm Tân Lập",
+         "Khu du lịch Cánh đồng bất tận", "Săn mây Núi Bà Đen"],
         ["Khu nghỉ dưỡng hồ Dầu Tiếng"],
     ),
     "Vĩnh Long": _d(
-        NAM, ["Bến Tre", "Trà Vinh", "Cồn Phụng", "An Bình"],
-        ["Cù lao An Bình", "Ao Bà Om", "Chùa Âng", "Cồn Phụng", "Biển Ba Động"],
+        NAM, ["Bến Tre", "Trà Vinh", "Cồn Phụng", "An Bình",
+         "Chợ Lách", "Mang Thít", "Cầu Kè"],
+        ["Cù lao An Bình", "Ao Bà Om", "Chùa Âng", "Cồn Phụng", "Biển Ba Động",
+         "Văn Thánh Miếu Vĩnh Long", "Lò gạch Mang Thít", "Chùa Phật Ngọc Xá Lợi",
+         "Nhà cổ Cai Cường", "Khu lưu niệm Võ Văn Kiệt", "Khu lưu niệm Phạm Hùng",
+         "Chùa Hang (Trà Vinh)", "Chùa Vàm Rây", "Chùa Cò Nodol",
+         "Bảo tàng Văn hóa Khmer", "Cồn Chim", "Đền thờ Bác Hồ Trà Vinh",
+         "Khu lưu niệm Nguyễn Đình Chiểu", "Đền thờ Nguyễn Thị Định", "Sân chim Vàm Hồ",
+         "Cồn Quy", "Di tích Đồng Khởi"],
         ["Bánh tét Trà Cuốn", "Bún nước lèo Trà Vinh", "Kẹo dừa Bến Tre",
-         "Chôm chôm Vĩnh Long"],
+         "Chôm chôm Vĩnh Long",
+         "Cá tai tượng chiên xù", "Bánh xèo hến", "Bưởi Năm Roi Bình Minh",
+         "Khoai lang Bình Tân", "Cháo ám Trà Vinh", "Bún suông", "Dừa sáp Cầu Kè",
+         "Bánh canh Bến Có", "Cơm dừa Bến Tre", "Bánh tráng Mỹ Lồng",
+         "Bánh phồng Sơn Đốc", "Đuông dừa", "Bánh canh bột xắt"],
         ["Đi xuồng ba lá", "Du thuyền sông Cổ Chiên",
-         "Tham quan lò kẹo dừa", "Vườn trái cây Vĩnh Long"],
+         "Tham quan lò kẹo dừa", "Vườn trái cây Vĩnh Long",
+         "Khu du lịch Vinh Sang", "Khu du lịch Lan Vương", "Làng hoa Chợ Lách",
+         "Đi xe ngựa Bến Tre", "Vườn trái cây Cái Mơn", "Biển Thạnh Phú",
+         "Lễ hội Ok Om Bok Trà Vinh", "Nghe đờn ca tài tử Cồn Phụng"],
         ["Homestay Cù lao An Bình"],
     ),
     "Đồng Tháp": _d(
-        NAM, ["Tiền Giang", "Mỹ Tho", "Sa Đéc", "Cái Bè", "Tràm Chim"],
+        NAM, ["Tiền Giang", "Mỹ Tho", "Sa Đéc", "Cái Bè", "Tràm Chim",
+         "Cao Lãnh", "Gò Công", "Lai Vung", "Tháp Mười"],
         ["Vườn quốc gia Tràm Chim", "Làng hoa Sa Đéc", "Khu du lịch Gáo Giồng",
          "Khu di tích Xẻo Quýt", "Cồn Thới Sơn", "Chùa Vĩnh Tràng",
-         "Chợ nổi Cái Bè"],
+         "Chợ nổi Cái Bè",
+         "Lăng cụ Phó bảng Nguyễn Sinh Sắc", "Nhà cổ Huỳnh Thủy Lê",
+         "Chùa Kiến An Cung", "Khu di tích Gò Tháp", "Chùa Phước Kiển (Chùa Lá Sen)",
+         "Đồng sen Tháp Mười", "Làng cổ Đông Hòa Hiệp", "Nhà Đốc Phủ Hải",
+         "Lăng Hoàng Gia Gò Công", "Di tích Rạch Gầm - Xoài Mút", "Di tích Ấp Bắc",
+         "Trại rắn Đồng Tâm", "Nhà cổ Ba Đức", "Nhà thờ Cái Bè"],
         ["Hủ tiếu Mỹ Tho", "Nem Lai Vung", "Cá lóc nướng trui",
-         "Xoài cát Hòa Lộc"],
-        ["Đi xuồng Cồn Thới Sơn", "Nghe đờn ca tài tử", "Vườn trái cây Cái Bè"],
-        ["Mekong Lodge", "Homestay Cái Bè"],
+         "Xoài cát Hòa Lộc",
+         "Hủ tiếu Sa Đéc", "Bánh xèo Cao Lãnh", "Lẩu cá linh bông điên điển",
+         "Chuột đồng quay lu", "Cơm gói lá sen", "Hạt sen Tháp Mười",
+         "Quýt hồng Lai Vung", "Xoài Cao Lãnh", "Bún gỏi già Mỹ Tho",
+         "Mắm tôm chà Gò Công", "Bánh giá Chợ Giồng", "Vú sữa Lò Rèn",
+         "Sầu riêng Cai Lậy"],
+        ["Đi xuồng Cồn Thới Sơn", "Nghe đờn ca tài tử", "Vườn trái cây Cái Bè",
+         "Biển Tân Thành", "Cù lao Tân Phong", "Vườn quýt hồng Lai Vung",
+         "Khu du lịch Phương Nam", "Festival Hoa Sa Đéc", "Làng chiếu Định Yên",
+         "Đi xuồng ngắm sếu Tràm Chim", "Làng bột Sa Đéc",
+         "Khu du lịch Happy Land Hùng Thy"],
+        ["Mekong Lodge", "Homestay Cái Bè",
+         "Mekong Riverside Boutique Resort"],
     ),
     "An Giang": _d(
         NAM, ["Kiên Giang", "Phú Quốc", "Rạch Giá", "Hà Tiên", "Châu Đốc",
-              "Trà Sư"],
+              "Trà Sư",
+         "Nam Du", "Long Xuyên", "Tịnh Biên", "Tri Tôn", "Hòn Sơn"],
         ["Bãi Sao", "Bãi Dài", "Làng chài Hàm Ninh", "Cáp treo Hòn Thơm",
          "Núi Sam", "Miếu Bà Chúa Xứ", "Rừng tràm Trà Sư", "Núi Cấm",
-         "Mũi Nai Hà Tiên"],
+         "Mũi Nai Hà Tiên",
+         "Nhà tù Phú Quốc", "Dinh Cậu", "Suối Tranh", "Vườn quốc gia Phú Quốc",
+         "Chùa Hộ Quốc", "Hòn Móng Tay", "Hòn Mây Rút", "Quần đảo Nam Du", "Hòn Sơn",
+         "Quần đảo Hải Tặc", "Hòn Phụ Tử", "Thạch Động", "Lăng Mạc Cửu",
+         "Đình Nguyễn Trung Trực", "Vườn quốc gia U Minh Thượng", "Lăng Thoại Ngọc Hầu",
+         "Chùa Tây An", "Chùa Hang Châu Đốc", "Khu lưu niệm Bác Tôn",
+         "Khu di tích Óc Eo", "Nhà mồ Ba Chúc", "Đồi Tức Dụp", "Hồ Tà Pạ",
+         "Chợ nổi Long Xuyên", "Thánh đường Mubarak"],
         ["Gỏi cá trích", "Bún quậy", "Nhum biển", "Hải sản tươi sống",
-         "Bún cá Châu Đốc", "Mắm Châu Đốc"],
+         "Bún cá Châu Đốc", "Mắm Châu Đốc",
+         "Bún kèn Phú Quốc", "Còi biên mai nướng", "Ghẹ Hàm Ninh", "Nước mắm Phú Quốc",
+         "Rượu sim Phú Quốc", "Tiêu Phú Quốc", "Nấm tràm", "Bún cá Kiên Giang",
+         "Bánh canh ghẹ", "Bánh thốt nốt", "Lẩu mắm Châu Đốc", "Bò cạp Bảy Núi",
+         "Gà đốt Ô Thum", "Cơm tấm Long Xuyên", "Tung lò mò", "Cháo bò Tri Tôn",
+         "Xôi xiêm Hà Tiên"],
         ["VinWonders Phú Quốc", "Grand World Phú Quốc", "Vinpearl Safari",
-         "Chợ đêm Dinh Cậu", "Sun World Hòn Thơm", "Chèo xuồng rừng tràm Trà Sư"],
+         "Chợ đêm Dinh Cậu", "Sun World Hòn Thơm", "Chèo xuồng rừng tràm Trà Sư",
+         "Cầu Hôn Phú Quốc", "Thị trấn Hoàng Hôn", "Bãi Khem", "Bãi Trường",
+         "Bãi Ông Lang", "Câu mực đêm Phú Quốc", "Lặn ngắm san hô Phú Quốc",
+         "Show Tinh hoa Việt Nam", "Chợ Tịnh Biên", "Chợ Châu Đốc", "Cáp treo Núi Sam",
+         "Cáp treo Núi Cấm", "Lễ hội đua bò Bảy Núi", "Lễ hội Vía Bà Chúa Xứ",
+         "Làng Chăm Châu Giang", "Biển Hòn Chông", "Chợ đêm Hà Tiên"],
         ["JW Marriott Phú Quốc Emerald Bay", "Vinpearl Resort & Spa Phú Quốc",
-         "Salinda Resort Phú Quốc", "InterContinental Phu Quoc Long Beach"],
+         "Salinda Resort Phú Quốc", "InterContinental Phu Quoc Long Beach",
+         "Premier Village Phu Quoc Resort", "La Veranda Resort Phú Quốc",
+         "Fusion Resort Phú Quốc", "Victoria Núi Sam Lodge"],
     ),
     "Cà Mau": _d(
-        NAM, ["Bạc Liêu", "Đất Mũi", "U Minh"],
+        NAM, ["Bạc Liêu", "Đất Mũi", "U Minh",
+         "Năm Căn", "Sông Đốc", "Gành Hào"],
         ["Mũi Cà Mau", "Vườn quốc gia U Minh Hạ", "Hòn Đá Bạc",
-         "Nhà Công tử Bạc Liêu", "Vườn chim Bạc Liêu", "Chùa Xiêm Cán"],
-        ["Cua Cà Mau", "Bánh tằm bì", "Mật ong U Minh", "Lẩu mắm"],
+         "Nhà Công tử Bạc Liêu", "Vườn chim Bạc Liêu", "Chùa Xiêm Cán",
+         "Hòn Khoai", "Đầm Thị Tường", "Rừng đước Năm Căn",
+         "Khu tưởng niệm Bác Hồ Cà Mau", "Chùa Monivongsa Bopharam",
+         "Biểu tượng con tàu Mũi Cà Mau", "Nhà thờ Tắc Sậy", "Phật Bà Nam Hải",
+         "Tháp cổ Vĩnh Hưng", "Khu lưu niệm Cao Văn Lầu",
+         "Quảng trường Hùng Vương Bạc Liêu", "Đồng hồ Thái Dương",
+         "Đền thờ Bác Hồ Châu Thới", "Vườn nhãn cổ Bạc Liêu"],
+        ["Cua Cà Mau", "Bánh tằm bì", "Mật ong U Minh", "Lẩu mắm",
+         "Ba khía Rạch Gốc", "Cá thòi lòi nướng muối ớt", "Tôm khô Rạch Gốc",
+         "Vọp nướng mỡ hành", "Lẩu cá kèo", "Bún bò cay Bạc Liêu",
+         "Bánh củ cải Bạc Liêu", "Bánh xèo Giồng Nhãn", "Bún nước lèo Bạc Liêu",
+         "Bồn bồn chua", "Cá lóc nướng trui", "Chuối khô Trần Hợi"],
         ["Cột mốc tọa độ quốc gia GPS 0001", "Cánh đồng điện gió Bạc Liêu",
-         "Chèo xuồng rừng tràm U Minh"],
+         "Chèo xuồng rừng tràm U Minh",
+         "Bãi Khai Long", "Khu du lịch Nhà Mát", "Nhà hát Ba Nón Lá",
+         "Đi vỏ lãi rừng Đất Mũi", "Gác kèo ong U Minh", "Lễ hội Nghinh Ông Sông Đốc",
+         "Nghe đờn ca tài tử Bạc Liêu", "Cánh đồng muối Bạc Liêu"],
         ["Homestay Đất Mũi"],
     ),
 }
+
+# ==================== GIÁ GỢI Ý ====================
+# Đơn vị: nghìn đồng cho một người. Muốn sửa giá thì sửa ở đây.
+
+# Giá tra trên mạng tháng 12/2026: "tên": (thấp, cao, tính theo)
+PRICE_CHECKED = {
+    # Hà Nội, miền Bắc
+    "Phở Thìn": (70, 130, "tô phở, tùy cỡ"), "Bún chả Hương Liên": (60, 80, "suất"),
+    "Cà phê trứng Giảng": (35, 60, "ly"),
+    "Văn Miếu Quốc Tử Giám": (30, 70, "vé"), "Hoàng thành Thăng Long": (30, 30, "vé"),
+    "Lăng Chủ tịch Hồ Chí Minh": (0, 0, ""), "Đền Ngọc Sơn": (30, 40, "vé"),
+    "Nhà tù Hỏa Lò": (30, 50, "vé"), "Bảo tàng Dân tộc học Việt Nam": (40, 40, "vé"),
+    "Bảo tàng Lịch sử Quân sự Việt Nam": (30, 40, "vé"), "Chùa Hương": (130, 180, "vé và đò"),
+    "Vườn quốc gia Ba Vì": (40, 60, "vé"), "Thành Cổ Loa": (10, 10, "vé"),
+    "Chùa Thầy": (15, 15, "vé"), "Chùa Tây Phương": (10, 10, "vé"),
+    "Làng cổ Đường Lâm": (20, 20, "vé"), "Công viên Thủ Lệ": (10, 30, "vé"),
+    "Múa rối nước Thăng Long": (100, 185, "vé"), "Thiên Sơn Suối Ngà": (150, 150, "vé"),
+    "Vườn quốc gia Cát Bà": (40, 80, "vé"), "Vịnh Lan Hạ": (30, 50, "vé, chưa gồm tàu"),
+    "Cột cờ Lũng Cú": (25, 25, "vé"), "Dinh thự họ Vương": (20, 20, "vé"),
+    "Khu di tích Tân Trào": (20, 20, "vé"),
+    "Fansipan": (800, 850, "vé cáp treo khứ hồi"),
+    "Cáp treo Fansipan": (800, 850, "vé cáp treo khứ hồi"),
+    "Bản Cát Cát": (70, 150, "vé"), "Thác Bạc": (20, 40, "vé"), "Bản Tả Van": (70, 70, "vé"),
+    "Bản Tả Phìn": (20, 20, "vé"), "Khu du lịch Hàm Rồng": (70, 90, "vé"),
+    "Hồ Ba Bể": (25, 46, "vé, chưa gồm thuyền"), "Vườn quốc gia Ba Bể": (25, 46, "vé"),
+    "Động Hua Mạ": (25, 25, "vé"), "Hồ Núi Cốc": (120, 130, "vé"),
+    "Khu du lịch hồ Núi Cốc": (120, 130, "vé"), "Đền Hùng": (10, 10, "vé"),
+    "Thiền viện Trúc Lâm Tây Thiên": (200, 240, "vé cáp treo"),
+    "Suối khoáng Kim Bôi": (65, 65, "vé"),
+    "Vịnh Hạ Long": (260, 310, "vé tuyến ban ngày, chưa gồm tàu"),
+    "Đảo Tuần Châu": (350, 400, "vé"), "Yên Tử": (280, 350, "vé cáp treo khứ hồi"),
+    "Sun World Hạ Long": (380, 380, "vé"), "Cáp treo Nữ Hoàng": (380, 380, "vé"),
+    "Tràng An": (250, 300, "vé gồm đò"), "Chèo thuyền Tràng An": (250, 300, "vé gồm đò"),
+    "Tam Cốc - Bích Động": (120, 250, "vé"), "Cố đô Hoa Lư": (20, 20, "vé"),
+    "Phố cổ Hoa Lư": (0, 0, ""), "Chùa Bái Đính": (100, 150, "vé xe điện"),
+    "Vườn quốc gia Cúc Phương": (60, 60, "vé"), "Xem linh trưởng Cúc Phương": (60, 60, "vé"),
+    "Đầm Vân Long": (50, 100, "vé"), "Hang Múa": (100, 150, "vé"),
+    "Leo Hang Múa": (100, 150, "vé"), "Đầm sen Hang Múa": (100, 150, "vé"),
+    "Nhà thờ đá Phát Diệm": (0, 0, ""), "Phủ Dầy": (0, 0, ""), "Đền Trần Nam Định": (0, 0, ""),
+    "Chùa Địa Tạng Phi Lai": (0, 0, ""), "Thung Nham": (100, 150, "vé"),
+    "Tuyệt Tình Cốc (Động Am Tiên)": (100, 100, "vé"),
+    "Chùa Tam Chúc": (250, 300, "vé thuyền, xe điện"),
+    "Khu du lịch Tam Chúc": (250, 300, "vé thuyền, xe điện"),
+    "Suối khoáng Kênh Gà": (350, 500, "vé"),
+    "Thác Bản Giốc": (45, 45, "vé"), "Động Ngườm Ngao": (30, 40, "vé"),
+    "Khu di tích Pác Bó": (20, 25, "vé"), "Hang Pác Bó": (20, 25, "vé"),
+    "Chùa Tam Thanh": (20, 20, "vé"), "Động Nhị Thanh": (20, 20, "vé"),
+    "Đồi A1": (15, 15, "vé"), "Hầm Đờ Cát": (15, 15, "vé"),
+    "Bảo tàng Chiến thắng Điện Biên Phủ": (15, 15, "vé"),
+    "Sở chỉ huy Mường Phăng": (15, 15, "vé"),
+    "Nhà tù Sơn La": (30, 30, "vé"), "Thác Dải Yếm": (10, 50, "vé"),
+    "Rừng thông Bản Áng": (30, 30, "vé"), "Thung lũng mận Nà Ka": (20, 20, "vé"),
+    "Happy Land Mộc Châu": (20, 30, "vé"),
+    # Miền Trung, Tây Nguyên
+    "Thành nhà Hồ": (20, 20, "vé"), "Suối cá thần Cẩm Lương": (20, 20, "vé"),
+    "Khu di tích Lam Kinh": (10, 10, "vé"), "Sun World Sầm Sơn": (100, 100, "vé"),
+    "VinWonders Cửa Hội": (100, 100, "vé"),
+    "Động Phong Nha": (150, 150, "vé, chưa gồm thuyền"), "Động Tiên Sơn": (80, 80, "vé"),
+    "Động Thiên Đường": (250, 250, "vé"), "Suối nước Moọc": (80, 80, "vé"),
+    "Zipline Sông Chày": (370, 370, "vé"), "Địa đạo Vịnh Mốc": (40, 50, "vé"),
+    "Cầu Hiền Lương - sông Bến Hải": (40, 40, "vé"), "Nhà tù Lao Bảo": (20, 20, "vé"),
+    "Sân bay Tà Cơn": (20, 20, "vé"),
+    "Đại Nội Huế": (200, 200, "vé"), "Lăng Khải Định": (150, 150, "vé"),
+    "Lăng Tự Đức": (150, 150, "vé"), "Lăng Minh Mạng": (150, 150, "vé"),
+    "Lăng Gia Long": (150, 150, "vé"), "Điện Hòn Chén": (50, 50, "vé"),
+    "Đàn Nam Giao": (50, 50, "vé"), "Bảo tàng Cổ vật Cung đình Huế": (50, 50, "vé"),
+    "Vườn quốc gia Bạch Mã": (60, 60, "vé"), "Làng cổ Phước Tích": (30, 30, "vé"),
+    "Nhà vườn An Hiên": (35, 35, "vé"), "Cầu ngói Thanh Toàn": (20, 20, "vé nhà trưng bày"),
+    "Suối Voi": (50, 50, "vé"), "Nghe ca Huế trên sông Hương": (100, 100, "vé"),
+    "Suối khoáng nóng Thanh Tân": (160, 760, "vé tùy dịch vụ"),
+    "Bà Nà Hills": (750, 1000, "vé cáp treo"), "Cầu Vàng": (750, 1000, "vé cáp treo Bà Nà"),
+    "Ngũ Hành Sơn": (40, 40, "vé"), "Bảo tàng Điêu khắc Chăm": (40, 40, "vé"),
+    "Asia Park": (200, 200, "vé"),
+    "Phố cổ Hội An": (20, 20, "điểm tham quan"), "Chùa Cầu": (20, 20, "vé"),
+    "Hội quán Phúc Kiến": (20, 20, "vé"), "Nhà cổ Tấn Ký": (20, 20, "vé"),
+    "Thánh địa Mỹ Sơn": (40, 100, "vé"), "Cù Lao Chàm": (70, 70, "vé, chưa gồm tàu"),
+    "Tháp Chăm Khương Mỹ": (20, 20, "vé"), "Làng gốm Thanh Hà": (35, 35, "vé"),
+    "Làng rau Trà Quế": (35, 35, "vé"), "Làng mộc Kim Bồng": (0, 0, ""),
+    "Rừng dừa Bảy Mẫu": (30, 30, "vé, chưa gồm thuyền thúng"),
+    "Đi thuyền thúng Cẩm Thanh": (90, 130, "lượt, đi 2 người một thuyền"),
+    "Show Ký ức Hội An": (420, 1200, "vé tùy hạng"),
+    "VinWonders Nam Hội An": (450, 450, "vé"),
+    "Bánh mì Phượng": (35, 45, "ổ"), "Cao lầu Hội An": (30, 50, "tô"),
+    "Mì Quảng": (25, 70, "tô"), "Cơm gà Hội An": (45, 70, "đĩa"),
+    "Eo Gió": (25, 25, "vé"), "Kỳ Co": (60, 60, "vé, chưa gồm cano"),
+    "Tháp Đôi": (8, 20, "vé"), "Tháp Bánh Ít": (7, 20, "vé"),
+    "Bảo tàng Quang Trung": (15, 20, "vé"), "Hầm Hô": (20, 20, "vé"),
+    "Tháp Bà Ponagar": (22, 22, "vé"), "Hòn Chồng": (22, 22, "vé"),
+    "Viện Hải dương học": (40, 40, "vé"), "Bảo tàng Yersin": (20, 20, "vé"),
+    "Hòn Mun": (22, 22, "vé, chưa gồm tàu"), "Hòn Tằm": (120, 560, "vé tùy gói"),
+    "Đảo Bình Hưng": (30, 30, "vé, chưa gồm tàu"), "Hang Rái": (20, 20, "vé"),
+    "Tháp Po Klong Garai": (20, 20, "vé"), "Vinpearl Land Nha Trang": (500, 880, "vé"),
+    "Tắm bùn khoáng Tháp Bà": (100, 200, "vé"), "Hòn Lao (Đảo Khỉ)": (120, 180, "vé"),
+    "Suối Hoa Lan": (140, 220, "vé"), "Thác Yang Bay": (100, 120, "vé"),
+    "Suối Ba Hồ": (50, 50, "vé"), "Biển Dốc Lết": (20, 50, "vé"),
+    "Vườn nho Ba Mọi": (15, 15, "vé"),
+    "Thung lũng Tình Yêu": (100, 250, "vé"), "Dinh Bảo Đại": (30, 90, "vé"),
+    "Thác Datanla": (30, 50, "vé"), "Máng trượt Datanla": (60, 150, "vé"),
+    "Thác Prenn": (30, 50, "vé"), "Thác Pongour": (10, 20, "vé"), "Thác Voi": (20, 20, "vé"),
+    "Đỉnh Langbiang": (30, 50, "vé, chưa gồm xe jeep"), "Hồ Than Thở": (20, 20, "vé"),
+    "Biệt thự Hằng Nga (Crazy House)": (40, 60, "vé"), "Ga Đà Lạt": (5, 5, "vé"),
+    "Vườn quốc gia Bidoup - Núi Bà": (20, 20, "vé"), "Làng Cù Lần": (60, 100, "vé"),
+    "Vườn hoa thành phố Đà Lạt": (50, 100, "vé"), "Cáp treo Đà Lạt": (70, 100, "vé khứ hồi"),
+    "Đường hầm Đất Sét": (60, 90, "vé"), "Làng hoa Vạn Thành": (40, 40, "vé"),
+    "Đồi Mộng Mơ": (50, 250, "vé"), "Tháp Chàm Pôshanu": (10, 10, "vé"),
+    "Hải đăng Kê Gà": (50, 60, "vé và tàu"), "Bàu Trắng": (10, 10, "vé, chưa gồm xe jeep"),
+    "Núi Tà Cú": (250, 270, "vé và cáp treo"),
+    "Buôn Đôn": (40, 50, "vé"), "Thác Dray Nur": (30, 30, "vé"),
+    "Bảo tàng Đắk Lắk": (20, 30, "vé"), "Nhà đày Buôn Ma Thuột": (4, 20, "vé"),
+    "Gành Đá Đĩa": (20, 22, "vé"), "Mũi Điện (Đại Lãnh)": (10, 20, "vé"),
+    "Đón bình minh Mũi Điện": (10, 20, "vé"), "Bãi Xép Phú Yên": (20, 20, "vé"),
+    # Miền Nam
+    "Bánh mì Huỳnh Hoa": (78, 83, "ổ"), "Cơm tấm Sài Gòn": (40, 90, "đĩa"),
+    "Bánh xèo 46A": (40, 100, "cái"), "Hủ tiếu Nam Vang": (40, 85, "tô"),
+    "Bún riêu Sài Gòn": (40, 70, "tô"), "Gỏi cuốn": (25, 60, "phần 3 cuốn"),
+    "Bánh tráng trộn": (20, 40, "phần"),
+    "Dinh Độc Lập": (40, 65, "vé"), "Bảo tàng Chứng tích Chiến tranh": (40, 40, "vé"),
+    "Bảo tàng Mỹ thuật TP.HCM": (30, 30, "vé"), "Bitexco Financial Tower": (100, 100, "vé Skydeck"),
+    "Địa đạo Củ Chi": (20, 110, "vé"), "Landmark 81": (810, 810, "vé đài quan sát"),
+    "Suối Tiên": (90, 120, "vé"), "Đầm Sen": (100, 240, "vé"),
+    "Thảo Cầm Viên Sài Gòn": (50, 50, "vé"), "Đại Nam Văn Hiến": (100, 200, "vé"),
+    "Múa rối nước Rồng Vàng": (350, 350, "vé"), "Bạch Dinh": (5, 15, "vé"),
+    "Khu du lịch Hồ Mây": (300, 400, "vé"), "Suối khoáng nóng Bình Châu": (150, 240, "vé"),
+    "Chợ nổi Cái Răng": (100, 175, "lượt, thuyền ghép"),
+    "Làng du lịch Mỹ Khánh": (80, 99, "vé"),
+    "Chùa Dơi (Sóc Trăng)": (10, 20, "vé xe điện"),
+    "Khu du lịch Bửu Long": (120, 120, "vé"), "Suối Mơ": (80, 100, "vé"),
+    "Khu du lịch Bò Cạp Vàng": (50, 60, "vé"), "Thác Đá Hàn": (80, 100, "vé"),
+    "Thác Giang Điền": (115, 159, "vé"),
+    "Cáp treo Núi Bà Đen": (150, 200, "vé"), "Sun World Núi Bà Đen": (150, 200, "vé"),
+    "Làng nổi Tân Lập": (45, 100, "vé"), "Chèo xuồng rừng tràm Tân Lập": (45, 100, "vé"),
+    "Tòa thánh Cao Đài": (0, 0, ""),
+    "Vườn quốc gia Tràm Chim": (20, 40, "vé, chưa gồm xuồng"),
+    "Khu di tích Xẻo Quýt": (5, 20, "vé"), "Khu du lịch Gáo Giồng": (10, 10, "vé"),
+    "Nhà cổ Huỳnh Thủy Lê": (15, 20, "vé"), "Trại rắn Đồng Tâm": (25, 30, "vé"),
+    "Cồn Thới Sơn": (50, 130, "tour"), "Đi xuồng Cồn Thới Sơn": (50, 130, "tour"),
+    "VinWonders Phú Quốc": (910, 910, "vé"), "Grand World Phú Quốc": (0, 0, ""),
+    "Show Tinh hoa Việt Nam": (300, 300, "vé"), "Cầu Hôn Phú Quốc": (50, 100, "vé"),
+    "Sun World Hòn Thơm": (600, 850, "vé"), "Cáp treo Hòn Thơm": (600, 850, "vé khứ hồi"),
+    "Nhà tù Phú Quốc": (0, 0, ""), "Dinh Cậu": (0, 0, ""), "Chùa Hộ Quốc": (0, 0, ""),
+    "Làng chài Hàm Ninh": (0, 0, ""), "Suối Tranh": (10, 10, "vé"),
+    "Núi Cấm": (10, 50, "vé, chưa gồm cáp treo"), "Cáp treo Núi Cấm": (200, 200, "vé"),
+    "Thạch Động": (5, 20, "vé"), "Mũi Nai Hà Tiên": (10, 50, "vé"),
+    "Nhà Công tử Bạc Liêu": (20, 30, "vé"), "Mũi Cà Mau": (10, 30, "vé"),
+    "Hòn Đá Bạc": (20, 25, "vé"), "Vườn quốc gia U Minh Hạ": (10, 10, "vé"),
+}
+
+# Giá ước tính theo từ khóa trong tên, xét lần lượt từ trên xuống.
+# Mỗi dòng: "từ khóa|từ khóa": (thấp, cao, tính theo)
+# Có dấu ^ ở đầu thì tên phải bắt đầu bằng từ khóa đó.
+PRICE_RULES = {
+    "food": {
+        "phở lệ": (80, 110, "tô"), "súp cua": (20, 50, "chén"), "thịt chua": (40, 90, "hộp mua về"),
+        "tôm hùm": (500, 1200, "phần"), "yến sào": (50, 150, "chén"),
+        "nhung hươu": (300, 800, "phần mua về"), "gà đông tảo": (300, 600, "người, ăn theo nhóm"),
+        "cá kho làng vũ đại": (150, 300, "người, mua niêu về"),
+        "sá sùng": (150, 300, "phần"), "cua huỳnh đế": (400, 900, "phần"),
+        "cua cà mau|^ghẹ|cù kỳ|sam biển": (150, 350, "phần"),
+        "cà phê chồn": (100, 260, "ly"), "cà phê|sữa đậu nành|sữa bò|atisô": (15, 50, "ly"),
+        "lẩu": (100, 250, "người"), "hải sản|^mực|^ngán|nhum|còi biên|sò huyết|vọp": (100, 300, "phần"),
+        "cá hồi": (150, 300, "người"),
+        "bánh canh ghẹ|bánh canh cua": (45, 90, "tô"),
+        "bánh mì xíu mại": (20, 40, "phần"), "bánh mì": (20, 45, "ổ"),
+        "phở cuốn": (50, 90, "phần"), "nem nướng|bánh tráng cuốn|bún đậu": (45, 90, "phần"),
+        "chả cá lã vọng": (120, 200, "suất"), "bún chìa": (60, 100, "tô"),
+        "bánh hỏi heo quay": (60, 120, "phần"),
+        "^phở|^bún|hủ tiếu|miến lươn|mì quảng|cao lầu|cháo|súp|bánh canh|bánh đa cua|canh cá|bò kho|bánh tằm":
+            (35, 70, "tô"),
+        "cơm lam gà nướng|gà nướng cơm lam|gà nướng|gà đốt|gà đồi|gà đen|gà sáu ngón|vịt":
+            (100, 200, "người"),
+        "cơm lam|cơm cháy|cơm dừa": (20, 60, "phần"), "cơm hến": (15, 35, "tô"),
+        "^cơm": (45, 90, "đĩa"), "xôi": (15, 40, "phần"), "sủi cảo|hoành thánh": (50, 90, "phần"),
+        "chè thái nguyên|chè shan": (100, 300, "phần mua về"), "chè lam": (20, 50, "gói"),
+        "^chè|^kem": (15, 45, "phần"), "^chả mực": (90, 200, "phần"),
+        "bánh cuốn chả mực": (50, 80, "đĩa"),
+        "bánh xèo tôm nhảy|bánh xèo mực|bánh xèo": (35, 90, "phần"),
+        "bánh cuốn|bánh ướt|bánh khoái|bánh khọt|bánh căn|bánh bèo|bánh lọc|bánh đập|bánh mướt|bánh ép"
+        "|bánh ram|ram|bánh hỏi|bánh cống|bánh củ cải|bánh tôm|bánh bao bánh vạc|bánh khoai|bánh giá"
+        "|bánh gật gù|bánh áp chao|nem cua bể|bánh xíu páo|bánh cao sằng|bánh tai|bánh quai vạc|bánh khúc"
+        "|bánh tẻ": (25, 60, "phần"),
+        "bánh tráng nướng|bột chiên|phá lấu|thắng dền|coóng phù|bánh coóng phù|bánh đúc|giá bể|^hến|^don"
+        "|đậu phụ|bánh trứng kiến|súp cua|chuối khô|khoai|mèn mén|bánh tam giác mạch": (20, 50, "phần"),
+        "bánh tráng|bánh phồng|bánh đa|bánh rế|muối tôm|mắc mật|mác mật|chẩm chéo|tương|cà pháo|nhút"
+        "|rau sắn|bồn bồn|quế|^tỏi": (20, 60, "phần mua về"),
+        "^bánh|^kẹo|mè xửng|phi cầu|cốm|mứt": (30, 80, "hộp mua về"),
+        "rượu cần": (50, 100, "người"), "rượu": (60, 200, "chai mua về"),
+        "mật ong|^hạt|^tiêu|nước mắm|^gạo|miến dong|mì gạo|^mắm|tôm chua|ba khía|cá thính"
+        "|nấm tràm|dừa sáp": (60, 200, "phần mua về"),
+        "tôm khô|lạp xưởng|thịt trâu gác bếp|thịt lợn gác bếp|bò một nắng|nem bùi": (150, 400, "phần mua về"),
+        "sầu riêng": (80, 200, "kg"),
+        "^cam|^bưởi|^vải|^nhãn|^mận|^xoài|^quýt|chôm chôm|^hồng|^na|^dâu|^nho|^táo|thanh long|mãng cầu|vú sữa"
+        "|dưa hấu|^chuối": (25, 80, "kg"),
+        "nem|tré|thịt chua|ruốc|chả tôm|chả gà|chả rươi|chả cá": (40, 120, "phần"),
+        "gỏi|vả trộn|nộm|rau|măng|cải mèo|ngọn su su|cà đắng|rêu": (40, 100, "đĩa"),
+        "ốc|đuông|dế|bò cạp": (50, 130, "phần"),
+        "dê|bê|bò|cừu|heo|lợn|dông|chuột|thắng cố|nậm pịa|khâu nhục|đồ nướng|tung lò mò|lam nhọ"
+        "|ếch|canh thụt|canh": (80, 200, "người"),
+        "cá|pa pỉnh": (80, 200, "người"),
+    },
+    "attractions": {
+        "hồ hoàn kiếm|^hồ tây|hồ con rùa|hồ xuân hương|hồ tuyền lâm": (0, 0, ""),
+        "sơn đoòng": (70000, 80000, "tour nhiều ngày"), "hang én": (7000, 9000, "tour 2 ngày"),
+        "hang va": (7000, 9000, "tour 2 ngày"), "tú làn": (1800, 6000, "tour"),
+        "thác k50": (1500, 2500, "tour trekking"), "nhà tù côn đảo": (40, 60, "vé"),
+        "đỉnh pu si lung|đỉnh bạch mộc|đỉnh tả liên|đỉnh putaleng|pha luông": (1500, 3000, "tour leo núi"),
+        "sông nho quế|hẻm tu sản": (100, 150, "vé thuyền"),
+        "đảo ti tốp|hang sửng sốt|động thiên cung|hang đầu gỗ|hòn trống mái hạ long|làng chài cửa vạn"
+        "|vịnh bái tử long": (260, 310, "vé tuyến vịnh, chưa gồm tàu"),
+        "^đảo lý sơn|^đảo cô tô|^đảo quan lạn|^đảo cồn cỏ|^đảo phú quý|nam du|hải tặc|^hòn sơn"
+        "|hòn khoai": (200, 700, "vé tàu cao tốc một chiều"),
+        "^đảo|hòn móng|hòn mây|cù lao xanh|điệp sơn|hòn yến|hòn nưa": (50, 250, "vé tàu"),
+        "núi bà đen": (150, 200, "vé cáp treo"), "rừng tràm trà sư": (100, 200, "vé và xuồng"),
+        "bảo tàng thế giới cà phê": (75, 150, "vé"), "cầu kính rồng mây": (300, 400, "vé"),
+        "bảo tàng|nhà tù|nhà lao|nhà đày|ngục|địa đạo|khám lớn|căn cứ|^dinh": (0, 40, "vé"),
+        "vườn quốc gia|khu bảo tồn|^rừng|vườn chim|sân chim": (20, 60, "vé"),
+        "^động|^hang|^thác|ngũ động": (20, 60, "vé"),
+        "chợ nổi": (100, 200, "lượt, thuyền ghép"), "^cù lao|^cồn": (50, 150, "lượt đò, tour"),
+        "khu du lịch": (20, 100, "vé"), "^tháp|^thành": (0, 20, "vé"),
+        "nhà cổ|dinh thự|nhà trăm cột|làng cổ|nhà đốc": (0, 40, "vé"),
+        "biển hồ": (0, 20, "vé"),
+        "hồ tà đùng|tà xùa|sống lưng|hồ lắk|hồ ba bể": (0, 100, "vé, dịch vụ"),
+        "^vịnh|^đầm|^phá|^hồ|^suối": (0, 50, "vé, dịch vụ"),
+        "": (0, 0, ""),
+    },
+    "entertainment": {
+        "mộc châu island|cầu kính bạch long": (300, 650, "vé"),
+        "^lễ hội|^hội|^festival|^chợ|^phố|^cầu|^quảng trường": (0, 0, ""),
+        "vinpearl safari": (650, 750, "vé"), "vinwonders|sun world": (300, 800, "vé"),
+        "săn mây|sống lưng": (0, 100, "vé, dịch vụ"),
+        "du thuyền ngủ đêm": (2250, 3700, "đêm"), "zoo safari": (200, 300, "vé"),
+        "lặn": (400, 900, "lượt"), "dù lượn": (1200, 2200, "lượt bay"),
+        "lướt ván diều": (1000, 2000, "buổi học"),
+        "trekking putaleng|trekking tây côn|tà năng": (1500, 3000, "tour"),
+        "trekking tú làn": (1800, 6000, "tour"), "trekking": (200, 600, "người, thuê hướng dẫn"),
+        "núi thần tài": (400, 600, "vé"), "yoko onsen": (400, 900, "vé"),
+        "i resort": (150, 400, "vé"), "hòa phú thành": (150, 400, "vé"),
+        "ozo treetop": (300, 450, "vé"), "hang tối": (250, 450, "vé"),
+        "cầu kính rồng mây": (300, 400, "vé"), "lotte observation": (200, 300, "vé"),
+        "câu mực": (300, 450, "tour"), "kayak": (100, 250, "lượt"),
+        "tàu hỏa leo núi": (100, 200, "vé"), "tắm lá thuốc": (100, 200, "lượt"),
+        "suối khoáng|nước khoáng|suối nước nóng": (50, 200, "vé"),
+        "cáp treo": (150, 300, "vé"), "buýt sông": (15, 15, "vé"), "metro": (7, 20, "vé"),
+        "xem thú đêm": (200, 350, "vé"),
+        "đi thuyền sông nho quế": (100, 150, "vé"),
+        "^chèo|chèo thuyền|đi xuồng|đi thuyền|du thuyền|đi vỏ lãi|đi xe ngựa|thả đèn": (50, 200, "lượt"),
+        "xem võ|rối nước|^nghe|^hát|làng chèo": (0, 150, "vé"),
+        "đạp xe|trượt cát": (30, 80, "lượt thuê"), "cắm trại": (100, 300, "đêm, thuê lều"),
+        "gác kèo ong": (150, 350, "tour"), "vườn trái cây|làng bưởi|vườn quýt|vườn vải": (30, 100, "vé"),
+        "hái chè|lò kẹo|fresh garden": (30, 120, "vé, dịch vụ"),
+        "flamingo|ecopark|flc|novaworld": (0, 200, "vé, dịch vụ"),
+        "khu du lịch|công viên kittyd|ecolodge|vườn cò|thác|đảo khỉ|suối": (20, 120, "vé"),
+        "đảo hoa": (0, 100, "vé, dịch vụ"), "hòn khô|hòn nưa|đảo cái chiên": (100, 300, "vé tàu, tour"),
+        "làng cà phê": (30, 80, "ly nước"),
+        "": (0, 0, ""),
+    },
+    # Phòng đôi chia hai người
+    "resorts": {
+        "amanoi|six senses": (8000, 15000, "đêm, phòng đôi chia 2"),
+        "intercontinental danang|four seasons|jw marriott phú quốc|banyan tree": (4000, 8000, "đêm, phòng đôi chia 2"),
+        "intercontinental|jw marriott|park hyatt|reverie|sofitel|azerai|anantara|premier village"
+        "|hyatt|tia wellness|naman|paradise cruise|mgallery|meliá hồ tràm": (1800, 4500, "đêm, phòng đôi chia 2"),
+        "homestay|farmstay|khu sinh thái|lak resort": (150, 400, "đêm, phòng đôi chia 2"),
+        "flc|mường thanh|lodge|garden|khu nghỉ dưỡng|sun spa|khu du lịch|casa marina|sea links"
+        "|pao s|belvedere|hidden charm|hòn dấu|cồn khương|tented": (400, 1000, "đêm, phòng đôi chia 2"),
+        "": (900, 2200, "đêm, phòng đôi chia 2"),
+    },
+}
+
+
+def _has_word(name, word):
+    """Tìm nguyên từ, để 'hang' không khớp nhầm với 'thang'."""
+    if word.startswith("^"):
+        return name.startswith(f" {word[1:]} ")
+    return f" {word} " in name
+
+
+def suggest_price(place, category):
+    """Trả về (thấp, cao, tính theo, đã tra) - giá tính bằng đồng cho một người."""
+    if place in PRICE_CHECKED:
+        low, high, unit = PRICE_CHECKED[place]
+        return low * 1000, high * 1000, unit, True
+    name = " " + re.sub(r"[^\w]+", " ", place.lower()).strip() + " "
+    for words, (low, high, unit) in PRICE_RULES.get(category, {}).items():
+        if not words or any(_has_word(name, w) for w in words.split("|")):
+            return low * 1000, high * 1000, unit, False
+    return None
+
+
+def price_text(price):
+    """Ví dụ: '70.000 - 130.000 đ / tô phở'."""
+    low, high, unit, _ = price
+    if high == 0:
+        return "Thường miễn phí vào cổng"
+    amount = f"{high:,.0f} đ" if low == high else (
+        f"{low:,.0f} - {high:,.0f} đ" if low else f"Miễn phí đến {high:,.0f} đ")
+    return amount.replace(",", ".") + (f" / {unit}" if unit else "")
+
+
+def price_middle(price):
+    """Mức giữa, làm tròn 5.000 đ, để điền sẵn vào ô chi phí."""
+    low, high = price[0], price[1]
+    if low == high:
+        return int(low)
+    return int(round((low + high) / 2 / 5000) * 5000)
+
 
 # ==================== PDF ====================
 def _get_font():
@@ -1345,6 +1226,863 @@ def export_trip_pdf(trip):
     buf.seek(0)
     return buf.getvalue()
 
+# ==================== GIAO DIỆN ====================
+# Bảng màu: xanh vịnh biển, đỏ đèn lồng, vàng lúa chín.
+# Tranh phong cảnh vẽ bằng SVG ngay trong code nên không cần tải ảnh.
+
+def _karst(x, base, w, h, color):
+    """Một ngọn núi đá vôi kiểu Hạ Long."""
+    return (
+        f'<path fill="{color}" d="M{x - w * .5:.0f} {base}'
+        f'C{x - w * .48:.0f} {base - h * .55:.0f} {x - w * .34:.0f} {base - h * .62:.0f} {x - w * .26:.0f} {base - h * .84:.0f}'
+        f'C{x - w * .16:.0f} {base - h * 1.04:.0f} {x + w * .08:.0f} {base - h * 1.04:.0f} {x + w * .16:.0f} {base - h * .8:.0f}'
+        f'C{x + w * .24:.0f} {base - h * .66:.0f} {x + w * .42:.0f} {base - h * .5:.0f} {x + w * .5:.0f} {base}Z"/>'
+    )
+
+
+def _cloud(x, y, s, opacity=.8):
+    return (
+        f'<g transform="translate({x} {y}) scale({s})" fill="#fff" opacity="{opacity}">'
+        '<rect x="0" y="22" width="190" height="22" rx="11"/>'
+        '<rect x="34" y="4" width="110" height="26" rx="13"/>'
+        '<rect x="80" y="40" width="150" height="16" rx="8"/></g>'
+    )
+
+
+def _palm(x, y, s, flip=1):
+    leaves = "".join(
+        f'<path transform="rotate({a})" d="M0 0C34 -34 84 -30 112 14C78 -4 40 -4 0 0Z"/>'
+        for a in (-165, -130, -88, -48, -10, 22)
+    )
+    return (
+        f'<g transform="translate({x} {y}) scale({s * flip} {s})">'
+        '<path d="M0 0C10 -90 26 -170 74 -246L88 -240C50 -170 34 -90 30 0Z" fill="#6B4A32"/>'
+        f'<g transform="translate(82 -244)" fill="#14614F">{leaves}'
+        '<circle cx="-6" cy="12" r="10" fill="#8A5A2B"/>'
+        '<circle cx="12" cy="14" r="10" fill="#8A5A2B"/></g></g>'
+    )
+
+
+def _svg_vinh():
+    """Vịnh Hạ Long lúc bình minh."""
+    far = "".join(_karst(x, 400, w, h, "#8FB8AE") for x, w, h in (
+        (90, 200, 120), (330, 170, 170), (560, 230, 110), (800, 160, 190),
+        (1010, 210, 130), (1260, 190, 210), (1480, 240, 150)))
+    mid = "".join(_karst(x, 418, w, h, "#3F8379") for x, w, h in (
+        (190, 220, 150), (700, 190, 150), (1390, 200, 270), (1540, 230, 190)))
+    near = "".join(_karst(x, 440, w, h, "#17504F") for x, w, h in (
+        (-10, 250, 200), (880, 170, 130), (1590, 210, 290)))
+    waves = "".join(
+        f'<rect x="{(i * 263) % 1600}" y="{456 + (i * 37) % 138}" width="{60 + (i * 29) % 90}" '
+        'height="4" rx="2" fill="#fff" opacity=".28"/>' for i in range(20))
+    ribs = "".join(
+        f'<path d="M{a} {b}L{c} {d}" stroke="#8E2A1A" stroke-width="3"/>'
+        for a, b, c, d in ((4, -140, 74, -122), (4, -100, 90, -84), (4, -60, 98, -48),
+                           (-12, -108, -66, -92), (-12, -70, -78, -58)))
+    boat = (
+        '<g transform="translate(1120 478) scale(1.15)">'
+        '<path d="M2 -186C64 -160 100 -90 100 -26L2 -22Z" fill="#D8482C"/>'
+        '<path d="M-10 -146C-54 -122 -80 -76 -84 -30L-10 -24Z" fill="#E8683F"/>'
+        f'{ribs}<rect x="-6" y="-196" width="6" height="186" fill="#4A2D1E"/>'
+        '<path d="M-116 -18H122L96 18C92 24 86 26 80 26H-74C-82 26 -88 22 -92 16Z" fill="#5A3523"/>'
+        '<path d="M-116 -18H122L118 -10H-110Z" fill="#F2B33D"/>'
+        '<rect x="-96" y="30" width="190" height="6" rx="3" fill="#D8482C" opacity=".35"/>'
+        '<rect x="-60" y="44" width="130" height="5" rx="2" fill="#D8482C" opacity=".25"/></g>')
+    return (
+        '<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#F6C667"/>'
+        '<stop offset=".6" stop-color="#FBE3B5"/><stop offset="1" stop-color="#FDF1DC"/></linearGradient>'
+        '<linearGradient id="b" x2="0" y2="1"><stop stop-color="#6DB3A6"/>'
+        '<stop offset="1" stop-color="#1F6F6B"/></linearGradient></defs>'
+        '<rect width="1600" height="600" fill="url(#a)"/>'
+        '<circle cx="1105" cy="196" r="78" fill="#E8683F"/>'
+        f'{_cloud(700, 90, .9)}{_cloud(1290, 60, 1.1)}{_cloud(250, 120, 1)}{far}{mid}'
+        f'<rect y="400" width="1600" height="200" fill="url(#b)"/>{near}'
+        f'<rect y="438" width="1600" height="162" fill="#1F6F6B" opacity=".45"/>{waves}{boat}')
+
+
+def _svg_nui():
+    """Ruộng bậc thang vùng cao."""
+    greens = ("#8DBF5A", "#A9CB5E", "#D9C04F", "#F0C043", "#C9C552", "#7DB255",
+              "#5B9A4C", "#3F8246")
+    steps = "".join(
+        f'<path fill="{c}" stroke="#FFF6D8" stroke-opacity=".55" stroke-width="4" '
+        f'd="M0 {330 + i * 36}C220 {270 + i * 40} 420 {400 + i * 28} 700 {366 + i * 32}'
+        f'S1130 {262 + i * 42} 1600 {330 + i * 34}V620H0Z"/>'
+        for i, c in enumerate(greens))
+    house = (
+        '<g transform="translate(1110 372)"><path d="M-62 0L-46 -46H46L62 0Z" fill="#7A4A2C"/>'
+        '<rect x="-44" y="0" width="88" height="34" fill="#B9793F"/>'
+        '<rect x="-10" y="8" width="20" height="26" fill="#4A2D1E"/>'
+        '<path d="M-40 34V56M-14 34V58M14 34V58M40 34V56" stroke="#4A2D1E" stroke-width="6"/></g>')
+    return (
+        '<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#7CC0CE"/>'
+        '<stop offset="1" stop-color="#EAF5E6"/></linearGradient></defs>'
+        '<rect width="1600" height="600" fill="url(#a)"/>'
+        '<circle cx="1240" cy="96" r="50" fill="#FFE08A"/>'
+        '<path fill="#8DB9B4" d="M0 340L180 190L330 280L560 120L760 270L960 90L1180 250L1370 130L1600 290V420H0Z"/>'
+        '<path fill="#4F8F84" d="M0 370L240 260L450 340L700 220L900 320L1130 190L1330 310L1600 220V460H0Z"/>'
+        f'{_cloud(420, 210, 1.4, .85)}{_cloud(980, 226, 1.5, .85)}{_cloud(60, 90, 1)}{steps}{house}')
+
+
+def _svg_phoco():
+    """Phố cổ với đèn lồng."""
+    houses = ""
+    x = -20
+    for i, (w, h) in enumerate(((190, 190), (150, 230), (210, 180), (170, 240), (190, 200),
+                                (160, 250), (210, 190), (170, 235), (190, 205))):
+        wall = ("#F0B63C", "#E6A02F", "#F5C65A")[i % 3]
+        top = 470 - h
+        doors = "".join(
+            f'<rect x="{x + w * k:.0f}" y="394" width="{w * .2:.0f}" height="76" fill="#6A3B22"/>'
+            f'<rect x="{x + w * k:.0f}" y="{top + 34}" width="{w * .2:.0f}" height="44" rx="3" fill="#2B6A63"/>'
+            for k in (.12, .4, .68))
+        houses += (
+            f'<rect x="{x}" y="{top}" width="{w}" height="{h}" fill="{wall}"/>'
+            f'<path d="M{x - 10} {top + 6}L{x + 16} {top - 44}H{x + w - 16}L{x + w + 10} {top + 6}Z" fill="#9C3F28"/>'
+            f'<path d="M{x - 4} 382L{x + 10} 360H{x + w - 10}L{x + w + 4} 382Z" fill="#B24D30"/>{doors}')
+        x += w
+    lanterns = ""
+    colors = ("#D8482C", "#F2B33D", "#E8683F", "#2F8F83", "#C93A56")
+    for i in range(15):
+        lx = 40 + i * 110
+        ly = 74 + 34 * (1 - ((i % 5) - 2) ** 2 / 4)
+        lanterns += (
+            f'<g transform="translate({lx} {ly:.0f})"><path d="M0 -16V0" stroke="#3A2A3C" stroke-width="3"/>'
+            f'<circle cy="26" r="46" fill="#FFD98A" opacity=".18"/>'
+            f'<ellipse cy="26" rx="27" ry="25" fill="{colors[i % 5]}"/>'
+            '<ellipse cy="26" rx="11" ry="25" fill="#fff" opacity=".22"/>'
+            '<rect x="-10" y="-2" width="20" height="6" fill="#F7D774"/>'
+            '<rect x="-10" y="48" width="20" height="6" fill="#F7D774"/>'
+            f'<path d="M0 54V78" stroke="{colors[i % 5]}" stroke-width="5"/></g>')
+    glow = "".join(
+        f'<rect x="{(i * 211) % 1600}" y="{492 + (i * 31) % 98}" width="{50 + (i * 23) % 80}" height="5" '
+        f'rx="2" fill="{colors[i % 2 + 1]}" opacity=".55"/>' for i in range(22))
+    return (
+        '<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#2C4A6B"/>'
+        '<stop offset=".55" stop-color="#B8697A"/><stop offset="1" stop-color="#F3A865"/></linearGradient></defs>'
+        f'<rect width="1600" height="600" fill="url(#a)"/>{houses}'
+        f'<rect y="470" width="1600" height="12" fill="#5A4A44"/><rect y="482" width="1600" height="118" fill="#23505A"/>{glow}'
+        f'<path d="M-20 60Q275 104 535 60T1090 60T1640 60" fill="none" stroke="#3A2A3C" stroke-width="3"/>{lanterns}')
+
+
+def _svg_bien():
+    """Biển xanh, dừa và thuyền thúng."""
+    boats = "".join(
+        f'<g transform="translate({x} {y}) scale({s})"><path d="M-60 0C-56 44 56 44 60 0Z" fill="#8A5A2B"/>'
+        '<ellipse rx="60" ry="14" fill="#5A3A20"/><ellipse rx="50" ry="9" fill="#C98F4E"/>'
+        '<path d="M-10 -2L70 -60" stroke="#4A2D1E" stroke-width="6"/></g>'
+        for x, y, s in ((1010, 420, 1), (1190, 380, .6)))
+    return (
+        '<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#5EBBD0"/>'
+        '<stop offset="1" stop-color="#E3F6EE"/></linearGradient>'
+        '<linearGradient id="b" x2="0" y2="1"><stop stop-color="#1F8A93"/>'
+        '<stop offset="1" stop-color="#7FD8C9"/></linearGradient></defs>'
+        '<rect width="1600" height="600" fill="url(#a)"/>'
+        '<circle cx="1050" cy="130" r="58" fill="#FFE08A"/>'
+        f'{_cloud(640, 80, 1)}{_cloud(1220, 70, 1.2)}{_cloud(180, 110, 1.2)}'
+        '<path fill="#5E9F92" d="M560 300C640 236 720 220 790 250C850 200 930 214 990 300Z"/>'
+        '<path fill="#3B8073" d="M1180 300C1260 214 1370 206 1460 262C1510 250 1570 270 1600 300Z"/>'
+        '<rect y="298" width="1600" height="302" fill="url(#b)"/>'
+        '<path d="M0 340H240M420 356H640M860 336H1040M1280 350H1480M120 400H300M620 412H820" '
+        'stroke="#fff" stroke-opacity=".4" stroke-width="4" stroke-linecap="round"/>'
+        '<path fill="#fff" opacity=".8" d="M0 500C260 450 520 520 800 486S1300 440 1600 480V620H0Z"/>'
+        '<path fill="#F4DDA6" d="M0 516C260 468 520 536 800 502S1300 458 1600 496V620H0Z"/>'
+        f'{boats}{_palm(1330, 560, 1.35)}{_palm(1500, 590, 1.6, -1)}')
+
+
+def _svg_songnuoc():
+    """Miền Tây sông nước."""
+    trees = "".join(_palm(x, 372, s, f) for x, s, f in (
+        (80, .7, 1), (260, .9, -1), (560, .75, 1), (820, .65, -1), (1330, .95, 1), (1500, .8, -1)))
+    bushes = "".join(
+        f'<ellipse cx="{i * 105}" cy="372" rx="92" ry="{36 + (i * 17) % 30}" fill="{("#2F7F5B", "#3F9468")[i % 2]}"/>'
+        for i in range(17))
+    lotus = "".join(
+        f'<g transform="translate({x} {y})"><ellipse rx="58" ry="14" fill="#2F7F5B"/>'
+        '<path d="M0 -44C14 -28 14 -10 0 -2C-14 -10 -14 -28 0 -44Z" fill="#F7A8B8"/>'
+        '<path d="M-32 -26C-10 -26 -2 -14 0 -2C-20 0 -32 -10 -32 -26ZM32 -26C10 -26 2 -14 0 -2C20 0 32 -10 32 -26Z" fill="#E77A95"/></g>'
+        for x, y in ((720, 560), (930, 580), (1290, 556), (1480, 578), (240, 566)))
+    fruit = "".join(
+        f'<circle cx="{-96 + i * 24}" cy="{-22 - (i % 2) * 14}" r="17" fill="{("#F2B33D", "#E8683F", "#8DBF5A")[i % 3]}"/>'
+        for i in range(8))
+    boat = (
+        '<g transform="translate(1090 470)">' + fruit +
+        '<path d="M-190 -34C-120 -6 120 -6 200 -40C170 18 130 26 90 26H-90C-140 26 -170 8 -190 -34Z" fill="#6A3B22"/>'
+        '<path d="M130 -24C126 -70 136 -92 148 -94C164 -92 170 -66 168 -30Z" fill="#7B3F61"/>'
+        '<circle cx="149" cy="-104" r="13" fill="#E9B98E"/>'
+        '<path d="M116 -106L149 -140L182 -106Z" fill="#F3DFA8"/>'
+        '<path d="M160 -76L214 34" stroke="#4A2D1E" stroke-width="6"/></g>')
+    return (
+        '<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#F7B267"/>'
+        '<stop offset="1" stop-color="#FDEBC8"/></linearGradient>'
+        '<linearGradient id="b" x2="0" y2="1"><stop stop-color="#D9B27A"/>'
+        '<stop offset="1" stop-color="#7D9A6B"/></linearGradient></defs>'
+        '<rect width="1600" height="600" fill="url(#a)"/><circle cx="1080" cy="180" r="74" fill="#FFF0BF"/>'
+        f'{_cloud(620, 90, 1.1, .6)}{_cloud(1260, 80, 1, .6)}{trees}{bushes}'
+        '<rect y="372" width="1600" height="228" fill="url(#b)"/>'
+        '<path d="M60 420H320M480 440H700M1330 430H1540M420 510H600M820 530H1000" '
+        f'stroke="#fff" stroke-opacity=".45" stroke-width="4" stroke-linecap="round"/>{boat}{lotus}')
+
+
+def _scene_uri(body):
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 600" '
+           f'width="1600" height="600" preserveAspectRatio="xMidYMid slice">{body}</svg>')
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+def _svg_monan():
+    """Tô phở nóng, dùng cho món ăn chưa có ảnh."""
+    steam = "".join(
+        f'<path d="M{x} 210C{x - 34} 170 {x + 34} 130 {x} 84" fill="none" stroke="#fff" '
+        'stroke-width="12" stroke-linecap="round" opacity=".55"/>' for x in (720, 800, 880))
+    herbs = "".join(
+        f'<ellipse cx="{x}" cy="{y}" rx="26" ry="11" fill="{c}" transform="rotate({a} {x} {y})"/>'
+        for x, y, c, a in ((650, 268, "#4F9A4A", 20), (730, 252, "#B5523B", -12), (810, 270, "#B5523B", 10),
+                           (890, 252, "#4F9A4A", -24), (950, 272, "#D8482C", 14)))
+    return (
+        '<rect width="1600" height="600" fill="#E9A23B"/>'
+        '<rect y="452" width="1600" height="148" fill="#9C4A28"/>'
+        '<ellipse cx="800" cy="478" rx="330" ry="30" fill="#7A3519"/>'
+        f'{steam}<path d="M540 266C552 404 640 470 720 474H880C960 470 1048 404 1060 266Z" fill="#F7F3E8"/>'
+        '<path d="M556 330C620 356 980 356 1044 330L1036 358C970 382 630 382 564 358Z" fill="#1F6F6B"/>'
+        '<ellipse cx="800" cy="266" rx="260" ry="46" fill="#FFFDF5"/>'
+        '<ellipse cx="800" cy="268" rx="232" ry="36" fill="#D98A35"/>'
+        '<path d="M620 268C680 250 720 288 780 268S900 250 970 270" fill="none" stroke="#FFF3D2" stroke-width="9"/>'
+        f'{herbs}<path d="M930 250L1190 96M960 262L1226 122" stroke="#5A2E1A" stroke-width="13" stroke-linecap="round"/>')
+
+def _nen(top, bottom, ground="", ground_y=440):
+    """Nền trời đổi màu và mặt đất cho các tranh theo loại địa điểm."""
+    floor = f'<rect y="{ground_y}" width="1600" height="{600 - ground_y}" fill="{ground}"/>' if ground else ""
+    return (
+        f'<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="{top}"/>'
+        f'<stop offset="1" stop-color="{bottom}"/></linearGradient></defs>'
+        f'<rect width="1600" height="600" fill="url(#a)"/>{floor}')
+
+
+def _cay(x, y, r, color="#2F7F5B"):
+    return (
+        f'<rect x="{x - r * .12:.0f}" y="{y - r}" width="{r * .24:.0f}" height="{r}" fill="#6B4A32"/>'
+        f'<circle cx="{x}" cy="{y - r * 1.5:.0f}" r="{r}" fill="{color}"/>'
+        f'<circle cx="{x - r * .7:.0f}" cy="{y - r * 1.1:.0f}" r="{r * .7:.0f}" fill="{color}"/>'
+        f'<circle cx="{x + r * .7:.0f}" cy="{y - r * 1.1:.0f}" r="{r * .7:.0f}" fill="{color}"/>')
+
+
+def _mai_cong(cx, y, w, h, color="#A8402A"):
+    """Mái ngói đầu đao cong."""
+    a = w / 2
+    return (
+        f'<path fill="{color}" d="M{cx - a - 34:.0f} {y - 22}Q{cx - a + 14:.0f} {y - 4} {cx - a * .62:.0f} {y - h}'
+        f'H{cx + a * .62:.0f}Q{cx + a - 14:.0f} {y - 4} {cx + a + 34:.0f} {y - 22}L{cx + a - 6:.0f} {y + 10}H{cx - a + 6:.0f}Z"/>'
+        f'<rect x="{cx - a * .62:.0f}" y="{y - h - 8}" width="{a * 1.24:.0f}" height="10" rx="4" fill="#F2B33D"/>')
+
+
+def _svg_chua():
+    """Chùa, đền, đình, miếu."""
+    pillars = "".join(f'<rect x="{x}" y="330" width="18" height="110" fill="#8E2A1A"/>' for x in range(620, 981, 57))
+    return (
+        _nen("#F3B27A", "#FDEBCB", "#7FA861") + '<circle cx="1000" cy="150" r="60" fill="#FFF0BF"/>'
+        + _cloud(420, 110, 1.1, .7) + _cloud(1080, 200, 1, .7)
+        + '<path fill="#9DBE9A" d="M0 440Q260 250 520 400T1040 380T1600 330V440Z"/>'
+        + _cay(470, 450, 62) + _cay(1140, 450, 70, "#3F9468")
+        + '<rect x="600" y="330" width="400" height="110" fill="#F0C878"/>' + pillars
+        + '<rect x="752" y="348" width="96" height="92" fill="#5A2E1A"/>'
+        + _mai_cong(800, 330, 440, 78) + '<rect x="690" y="206" width="220" height="50" fill="#F0C878"/>'
+        + _mai_cong(800, 208, 270, 66)
+        + '<path fill="#D9CDB4" d="M580 440H1020L1050 470H550Z"/><path fill="#C4B697" d="M550 470H1050L1080 500H520Z"/>')
+
+
+def _svg_thac():
+    """Thác nước, suối."""
+    streams = "".join(
+        f'<path d="M{x} 130V{430 + i % 3 * 8}" stroke="#fff" stroke-opacity=".7" stroke-width="{5 + i % 3 * 4}"/>'
+        for i, x in enumerate(range(706, 900, 24)))
+    foam = "".join(f'<circle cx="{680 + i * 27}" cy="{446 + i % 2 * 12}" r="{24 + i % 3 * 7}" fill="#fff" opacity=".85"/>' for i in range(10))
+    return (
+        _nen("#9AD3D8", "#EAF6E4") + '<path fill="#6FA98C" d="M0 260Q400 60 800 120T1600 220V600H0Z"/>'
+        '<path fill="#4C5F55" d="M380 130Q560 90 690 128V450H340Q420 300 380 130Z"/>'
+        '<path fill="#3E5049" d="M910 128Q1060 90 1220 140Q1190 300 1270 450H910Z"/>'
+        f'<rect x="690" y="122" width="220" height="330" fill="#A9E0E6"/>{streams}'
+        '<rect y="446" width="1600" height="154" fill="#3BA3A6"/>'
+        '<path d="M480 510H700M860 530H1100M620 566H900" stroke="#fff" stroke-opacity=".5" stroke-width="5" stroke-linecap="round"/>'
+        + foam + _cay(420, 460, 74) + _cay(1190, 460, 84, "#3F9468") + _cay(300, 480, 90, "#256B4C") + _cay(1330, 480, 90, "#256B4C"))
+
+
+def _svg_hang():
+    """Hang động."""
+    tops = "".join(
+        f'<path fill="#4A3B4F" d="M{x} 0H{x + 70}L{x + 35} {90 + (i * 67) % 130}Z"/>' for i, x in enumerate(range(480, 1100, 62)))
+    bottoms = "".join(
+        f'<path fill="#6A5160" d="M{x} 600H{x + 80}L{x + 40} {500 - (i * 53) % 80}Z"/>' for i, x in enumerate((400, 500, 1010, 1110, 1200)))
+    return (
+        '<rect width="1600" height="600" fill="#2E2436"/><path fill="#F6C667" d="M560 470Q540 180 800 150T1040 470Z"/>'
+        '<path fill="#FBE3B5" d="M640 470Q630 250 800 226T960 470Z"/>'
+        '<path fill="#8FB8AE" d="M640 470Q720 380 790 420T960 440V470Z"/>'
+        '<rect y="466" width="1600" height="134" fill="#2B6A73"/>'
+        '<path d="M620 490H980M660 520H940M700 548H900" stroke="#F6C667" stroke-opacity=".7" stroke-width="7" stroke-linecap="round"/>'
+        '<path d="M716 486H884Q860 516 800 516T716 486Z" fill="#5A3523"/><circle cx="800" cy="452" r="12" fill="#1D1722"/>'
+        f'<path d="M784 488Q786 462 800 462T816 488Z" fill="#1D1722"/>{tops}{bottoms}')
+
+
+def _svg_ho():
+    """Hồ, đầm giữa núi."""
+    return (
+        _nen("#8CCBE0", "#F3F6E0") + _cloud(520, 90, 1.1) + _cloud(960, 130, 1)
+        + '<path fill="#8DB9B4" d="M0 340L300 170L520 290L780 130L1010 290L1260 160L1600 320V360H0Z"/>'
+        '<path fill="#4F8F84" d="M0 350Q300 250 560 330T1080 320T1600 300V370H0Z"/>'
+        '<rect y="356" width="1600" height="244" fill="#4FA9B8"/>'
+        '<path fill="#8DB9B4" opacity=".45" d="M520 356L780 500L1010 356Z"/>'
+        '<path d="M440 420H640M900 440H1120M560 520H820M980 540H1160" stroke="#fff" stroke-opacity=".5" stroke-width="5" stroke-linecap="round"/>'
+        '<path d="M690 456H910Q880 492 800 492T690 456Z" fill="#7A4A2C"/><circle cx="790" cy="410" r="13" fill="#E9B98E"/>'
+        '<path d="M762 408L790 378L818 408Z" fill="#F3DFA8"/><path d="M770 458Q772 424 790 424T812 458Z" fill="#C8402A"/>'
+        '<path d="M806 432L880 500" stroke="#4A2D1E" stroke-width="6"/>' + _cay(430, 600, 80) + _cay(1180, 610, 90, "#3F9468"))
+
+
+def _svg_cho():
+    """Chợ, phố mua sắm."""
+    stalls = ""
+    for i, x in enumerate((430, 690, 950)):
+        color = ("#C8402A", "#1F6F6B", "#E8833A")[i]
+        stripes = "".join(
+            f'<path fill="{color if k % 2 == 0 else "#FFF6E3"}" d="M{x + k * 32} 210H{x + k * 32 + 32}V286A16 16 0 0 1 {x + k * 32} 286Z"/>'
+            for k in range(7))
+        goods = "".join(
+            f'<circle cx="{x + 24 + k * 25}" cy="{396 - k % 2 * 14}" r="17" fill="{("#F2B33D", "#D8482C", "#8DBF5A", "#E77A95")[(k + i) % 4]}"/>'
+            for k in range(8))
+        stalls += (
+            f'<path d="M{x + 10} 230V480M{x + 214} 230V480" stroke="#6B4A32" stroke-width="10"/>{stripes}{goods}'
+            f'<rect x="{x - 4}" y="406" width="232" height="70" rx="6" fill="#B9793F"/>')
+    return _nen("#F9D79B", "#FFF3DA", "#D9B78A", 466) + '<path fill="#EDC27E" d="M0 466V250H330V190H620V240H900V180H1240V250H1600V466Z"/>' + stalls
+
+
+def _svg_nhatho():
+    """Nhà thờ."""
+    towers = "".join(
+        f'<rect x="{x}" y="220" width="90" height="230" fill="#EBC9A8"/><path fill="#A8402A" d="M{x - 8} 222L{x + 45} 96L{x + 98} 222Z"/>'
+        f'<path d="M{x + 45} 98V52M{x + 30} 68H{x + 60}" stroke="#5A3523" stroke-width="7"/>'
+        f'<path fill="#5A3523" d="M{x + 28} 320V276A17 17 0 0 1 {x + 62} 276V320Z"/>' for x in (620, 890))
+    return (
+        _nen("#7FB9D6", "#FBEAD0", "#86AE6A", 446) + _cloud(470, 110, 1.1) + _cloud(1010, 170, .9)
+        + f'<path fill="#F5DDBF" d="M700 450V250L800 170L900 250V450Z"/>{towers}'
+        '<circle cx="800" cy="286" r="32" fill="#1F6F6B"/><circle cx="800" cy="286" r="32" fill="none" stroke="#A8402A" stroke-width="7"/>'
+        '<path fill="#5A3523" d="M766 450V386A34 34 0 0 1 834 386V450Z"/>' + _cay(530, 456, 56) + _cay(1070, 456, 60, "#3F9468"))
+
+
+def _svg_ditich():
+    """Bảo tàng, dinh thự, khu di tích."""
+    columns = "".join(f'<rect x="{x}" y="270" width="26" height="160" fill="#FFF6E3"/>' for x in range(592, 1000, 65))
+    return (
+        _nen("#94C7CF", "#FBEFD6", "#8FB573", 446) + _cloud(480, 100, 1) + _cloud(980, 80, 1.1)
+        + '<rect x="560" y="260" width="480" height="180" fill="#E3B45E"/>' + columns
+        + '<path fill="#C98F3F" d="M530 262L800 150L1070 262Z"/><path fill="#FFF6E3" d="M610 246L800 170L990 246Z"/>'
+        '<rect x="764" y="330" width="72" height="110" fill="#5A3523"/><rect x="530" y="430" width="540" height="22" fill="#D9CDB4"/>'
+        '<path d="M800 150V66" stroke="#5A3523" stroke-width="6"/><rect x="803" y="68" width="78" height="46" fill="#D32F1E"/>'
+        '<path fill="#F7D13D" d="M842 76L847 87H858L849 94L852 105L842 98L832 105L835 94L826 87H837Z"/>'
+        + _cay(480, 460, 58) + _cay(1130, 460, 62, "#3F9468"))
+
+
+def _svg_vuichoi():
+    """Khu vui chơi, công viên."""
+    wheel = ""
+    for i in range(10):
+        dx, dy = ((1, 0), (.809, .588), (.309, .951), (-.309, .951), (-.809, .588),
+                  (-1, 0), (-.809, -.588), (-.309, -.951), (.309, -.951), (.809, -.588))[i]
+        cx, cy = 720 + dx * 170, 250 + dy * 170
+        color = ("#C8402A", "#F2B33D", "#1F6F6B", "#E77A95", "#8DBF5A")[i % 5]
+        wheel += (
+            f'<path d="M720 250L{cx:.0f} {cy:.0f}" stroke="#fff" stroke-width="5"/>'
+            f'<circle cx="{cx:.0f}" cy="{cy:.0f}" r="24" fill="{color}"/>')
+    return (
+        _nen("#6FB6D9", "#FCE7C6", "#7FB06A", 470) + _cloud(430, 80, .9) + _cloud(980, 100, 1.1)
+        + '<path d="M720 250L620 480M720 250L820 480" stroke="#17504F" stroke-width="14"/>'
+        f'<circle cx="720" cy="250" r="170" fill="none" stroke="#17504F" stroke-width="9"/>{wheel}<circle cx="720" cy="250" r="20" fill="#17504F"/>'
+        '<path d="M900 476V360L1010 280L1120 360V476Z" fill="#FFF6E3"/><path fill="#C8402A" d="M880 366L1010 262L1140 366Z"/>'
+        '<path fill="#F2B33D" d="M960 366L1010 262L1060 366Z"/><path fill="#5A3523" d="M980 476V410A30 30 0 0 1 1040 410V476Z"/>'
+        + _cay(500, 486, 50) + _cay(1200, 486, 60, "#3F9468"))
+
+
+def _svg_rung():
+    """Rừng, vườn quốc gia."""
+    back = "".join(f'<path fill="#6FA98C" d="M{x} 430L{x + 60} {180 + (i * 47) % 90}L{x + 120} 430Z"/>' for i, x in enumerate(range(-20, 1600, 84)))
+    front = "".join(_cay(x, 520 + i % 2 * 24, 74 + (i * 13) % 34, ("#2F7F5B", "#3F9468", "#256B4C")[i % 3]) for i, x in enumerate(range(40, 1600, 170)))
+    return (
+        _nen("#A6D8CF", "#F4F4D2", "#5B9A4C", 420) + '<circle cx="860" cy="130" r="54" fill="#FFE9A8"/>' + back + front
+        + '<path fill="#E3CC97" d="M760 600Q800 520 770 470T800 420H816Q800 470 850 520T880 600Z"/>')
+
+
+def _svg_lang():
+    """Bản làng, làng nghề."""
+    houses = "".join(
+        f'<g transform="translate({x} {y}) scale({s})"><rect x="-80" y="-70" width="160" height="80" fill="#C98F4E"/>'
+        '<path fill="#8A5A2B" d="M-110 -60L-70 -150H70L110 -60Z"/><rect x="-18" y="-46" width="36" height="56" fill="#5A3523"/>'
+        '<path d="M-70 10V46M-24 10V46M24 10V46M70 10V46" stroke="#5A3523" stroke-width="9"/></g>'
+        for x, y, s in ((600, 380, .8), (980, 370, .85), (790, 440, 1.15)))
+    fields = "".join(f'<path d="M0 {500 + i * 24}Q400 {480 + i * 24} 800 {504 + i * 24}T1600 {496 + i * 24}" stroke="#D9C04F" stroke-width="9" fill="none"/>' for i in range(5))
+    return (
+        _nen("#F6CF8E", "#FDF1D8", "#9CBF5C", 420) + _cloud(480, 100, 1, .8)
+        + '<path fill="#7FA98F" d="M0 430L260 230L520 370L800 210L1090 360L1330 220L1600 380V430Z"/>'
+        + _cay(480, 440, 60) + _cay(1120, 440, 64, "#3F9468") + houses + fields)
+
+
+def _svg_lehoi():
+    """Lễ hội, biểu diễn."""
+    flags = "".join(
+        f'<path fill="{("#C8402A", "#F2B33D", "#1F6F6B", "#E77A95")[i % 4]}" d="M{420 + i * 58} {92 + abs(6 - i) * -5 + 30}h44l-22 50z"/>' for i in range(14))
+    people = "".join(
+        f'<circle cx="{x}" cy="402" r="20" fill="#E9B98E"/><path fill="{c}" d="M{x - 40} 520Q{x - 34} 426 {x} 426T{x + 40} 520Z"/>'
+        f'<path fill="#F3DFA8" d="M{x - 38} 398L{x} 358L{x + 38} 398Z"/>'
+        for x, c in ((540, "#7B3F61"), (640, "#1F6F6B"), (960, "#C8402A"), (1060, "#3F8379")))
+    return (
+        _nen("#7A3B52", "#F0A35E", "#5A2E3A", 510) + f'<path d="M400 100Q800 160 1240 100" fill="none" stroke="#FFF3D2" stroke-width="4"/>{flags}{people}'
+        '<ellipse cx="800" cy="330" rx="104" ry="104" fill="#A8402A"/><circle cx="800" cy="330" r="84" fill="#FBE3B5"/>'
+        '<circle cx="800" cy="330" r="30" fill="#F2B33D"/><path d="M730 430L700 520M870 430L900 520" stroke="#4A2D1E" stroke-width="14"/>'
+        '<path d="M880 250L970 190M720 250L630 190" stroke="#F3DFA8" stroke-width="10" stroke-linecap="round"/>')
+
+
+def _svg_cau():
+    """Cầu qua sông."""
+    cables = "".join(f'<path d="M{t} 170L{t + d} 376" stroke="#FFF6E3" stroke-width="4"/>' for t in (610, 990) for d in range(-180, 181, 36))
+    return (
+        _nen("#F0A878", "#FDE6C4") + '<circle cx="800" cy="210" r="70" fill="#FFF0BF"/>'
+        '<path fill="#8FB8AE" d="M0 400Q300 300 620 372T1200 350T1600 340V420H0Z"/><rect y="410" width="1600" height="190" fill="#3B8E97"/>'
+        f'{cables}<path d="M610 150V470M990 150V470" stroke="#C8402A" stroke-width="24"/><rect y="372" width="1600" height="20" fill="#7A3519"/>'
+        '<path d="M480 470H640M720 500H920M1000 480H1160M560 550H760" stroke="#fff" stroke-opacity=".5" stroke-width="5" stroke-linecap="round"/>')
+
+
+def _svg_diaan():
+    """Đĩa đồ ăn, dùng cho món nướng, món cuốn, bánh..."""
+    leaves = "".join(
+        f'<ellipse cx="{x}" cy="{y}" rx="52" ry="20" fill="{c}" transform="rotate({a} {x} {y})"/>'
+        for x, y, c, a in ((600, 330, "#4F9A4A", -28), (640, 372, "#7DB255", 16), (1000, 340, "#4F9A4A", 30), (960, 384, "#7DB255", -14)))
+    pieces = "".join(
+        f'<rect x="{x}" y="{y}" width="112" height="46" rx="23" fill="{c}" transform="rotate({a} {x + 56} {y + 23})"/>'
+        for x, y, c, a in ((668, 300, "#C9743A", -14), (780, 288, "#D98A35", 10), (700, 352, "#D98A35", 8), (818, 344, "#C9743A", -10)))
+    return (
+        '<rect width="1600" height="600" fill="#2F7F78"/><path fill="#286E68" d="M0 420H1600V600H0Z"/>'
+        '<ellipse cx="800" cy="392" rx="330" ry="150" fill="#1D5651"/><ellipse cx="800" cy="350" rx="320" ry="150" fill="#FFFDF5"/>'
+        f'<ellipse cx="800" cy="346" rx="250" ry="108" fill="#EFE6D2"/>{leaves}{pieces}'
+        '<ellipse cx="1190" cy="200" rx="84" ry="42" fill="#FFFDF5"/><ellipse cx="1190" cy="196" rx="62" ry="28" fill="#B5523B"/>'
+        '<circle cx="1174" cy="192" r="8" fill="#D8482C"/><circle cx="1204" cy="200" r="8" fill="#F2B33D"/>'
+        '<path d="M400 160L560 470M436 150L588 458" stroke="#5A2E1A" stroke-width="13" stroke-linecap="round"/>')
+
+
+def _svg_douong():
+    """Rượu, cà phê, trà."""
+    return (
+        '<rect width="1600" height="600" fill="#C9805A"/><rect y="440" width="1600" height="160" fill="#6B3A26"/>'
+        '<ellipse cx="800" cy="470" rx="300" ry="24" fill="#4F2A1B"/>'
+        '<path d="M660 150H720V220Q790 260 790 330V430Q790 466 754 466H626Q590 466 590 430V330Q590 260 660 220Z" fill="#1F6F6B"/>'
+        '<rect x="652" y="116" width="76" height="44" rx="8" fill="#F2B33D"/><rect x="590" y="320" width="200" height="84" fill="#FBE3B5"/>'
+        '<circle cx="690" cy="362" r="26" fill="#C8402A"/><path d="M850 350H1010L992 452Q988 466 972 466H888Q872 466 868 452Z" fill="#F7F3E8"/>'
+        '<ellipse cx="930" cy="352" rx="80" ry="18" fill="#FFFDF5"/><ellipse cx="930" cy="354" rx="66" ry="12" fill="#8A5A2B"/>'
+        '<path d="M906 316Q886 280 906 250M954 316Q934 280 954 250" stroke="#fff" stroke-opacity=".55" stroke-width="10" fill="none" stroke-linecap="round"/>')
+
+
+def _svg_traicay():
+    """Trái cây, đặc sản vườn."""
+    return (
+        '<rect width="1600" height="600" fill="#F6D98A"/><rect y="450" width="1600" height="150" fill="#B9793F"/>'
+        '<circle cx="690" cy="300" r="78" fill="#E8833A"/><circle cx="820" cy="262" r="86" fill="#8DBF5A"/><circle cx="930" cy="312" r="72" fill="#C8402A"/>'
+        '<circle cx="760" cy="336" r="62" fill="#F2B33D"/><circle cx="866" cy="344" r="58" fill="#A4508B"/>'
+        '<path d="M820 178Q826 146 856 134Q858 168 820 178Z" fill="#2F7F5B"/><path d="M690 224Q672 196 640 194Q650 226 690 224Z" fill="#2F7F5B"/>'
+        '<path d="M570 346H1040L990 470Q984 486 966 486H644Q626 486 620 470Z" fill="#8A5A2B"/>'
+        '<path d="M584 382H1026M600 420H1010M614 456H996" stroke="#C98F4E" stroke-width="10"/><rect x="556" y="334" width="498" height="24" rx="12" fill="#6B4A32"/>')
+
+
+def _svg_nghiduong():
+    """Khách sạn, khu nghỉ dưỡng có hồ bơi."""
+    windows = "".join(
+        f'<rect x="{x}" y="{y}" width="34" height="30" rx="4" fill="{("#1F6F6B", "#F2B33D")[(x + y) % 3 == 0]}"/>'
+        for y in range(176, 380, 50) for x in range(690, 910, 58))
+    umbrellas = "".join(
+        f'<path d="M{x} 380V470" stroke="#6B4A32" stroke-width="7"/><path fill="{c}" d="M{x - 66} 398Q{x} 326 {x + 66} 398Z"/>'
+        f'<path fill="#FFF6E3" d="M{x - 60} 470H{x + 50}L{x + 70} 440H{x + 84}L{x + 58} 486H{x - 60}Z"/>'
+        for x, c in ((540, "#C8402A"), (1050, "#E8833A")))
+    return (
+        _nen("#7CC5DA", "#FCEBCB", "#EBD6A6", 420) + _cloud(430, 90, 1) + _cloud(1000, 110, 1.1)
+        + '<rect x="660" y="146" width="280" height="290" rx="8" fill="#FFF6E3"/><rect x="644" y="132" width="312" height="22" rx="6" fill="#A8402A"/>'
+        + windows + _palm(500, 440, .9) + _palm(1110, 440, .95, -1) + umbrellas
+        + '<path fill="#3BB0BE" d="M560 500H1040Q1110 600 1060 600H540Q490 600 560 500Z"/>'
+        '<path d="M620 530H760M840 550H980M660 576H800" stroke="#fff" stroke-opacity=".6" stroke-width="5" stroke-linecap="round"/>')
+
+
+SCENES = {
+    "monan": _svg_monan,
+    "chua": _svg_chua, "thac": _svg_thac, "hang": _svg_hang, "ho": _svg_ho, "cho": _svg_cho,
+    "nhatho": _svg_nhatho, "ditich": _svg_ditich, "vuichoi": _svg_vuichoi, "rung": _svg_rung,
+    "lang": _svg_lang, "lehoi": _svg_lehoi, "cau": _svg_cau,
+    "diaan": _svg_diaan, "douong": _svg_douong, "traicay": _svg_traicay,
+    "nghiduong": _svg_nghiduong,
+    "vinh": _svg_vinh, "nui": _svg_nui, "phoco": _svg_phoco,
+    "bien": _svg_bien, "song": _svg_songnuoc,
+}
+
+# Tỉnh/thành nào dùng tranh nào
+PROVINCE_SCENE = {
+    "Hà Nội": "phoco", "Hải Phòng": "vinh", "Quảng Ninh": "vinh", "Ninh Bình": "vinh",
+    "Bắc Ninh": "phoco", "Hưng Yên": "song", "Huế": "phoco", "Đà Nẵng": "bien",
+    "Thanh Hóa": "bien", "Nghệ An": "bien", "Hà Tĩnh": "bien", "Quảng Trị": "vinh",
+    "Quảng Ngãi": "bien", "Gia Lai": "bien", "Khánh Hòa": "bien",
+    "Hồ Chí Minh": "phoco", "Cần Thơ": "song", "Đồng Nai": "nui", "Tây Ninh": "nui",
+    "Vĩnh Long": "song", "Đồng Tháp": "song", "An Giang": "song", "Cà Mau": "song",
+}
+# Những nơi có cảnh khác với tỉnh của mình
+PLACE_SCENE = {
+    "Hội An": "phoco", "Phú Quốc": "bien", "Hà Tiên": "bien", "Vũng Tàu": "bien",
+    "Côn Đảo": "bien", "Mũi Né": "bien", "Phan Thiết": "bien", "Pleiku": "nui",
+    "Măng Đen": "nui", "Kon Tum": "nui", "Pù Luông": "nui", "Cô Tô": "bien",
+    "Đồ Sơn": "bien", "Tuy Hòa": "bien", "Phú Yên": "bien", "Lăng Cô": "bien",
+    "Yên Tử": "nui", "Nam Du": "bien", "Hòn Sơn": "bien", "Phú Quý": "bien",
+    "Tà Đùng": "nui", "Bình Liêu": "nui",
+}
+
+
+def scene_for(destination):
+    """Chọn tranh hợp với điểm đến; không nhận ra thì dùng tranh vịnh biển."""
+    text = _norm(destination)
+    for place, scene in PLACE_SCENE.items():
+        if _norm(place) in text:
+            return scene
+    for prov, info in DESTINATIONS.items():
+        if any(_norm(n) in text for n in [prov] + info.get("aka", [])):
+            return PROVINCE_SCENE.get(prov, "nui")
+    return "vinh"
+
+
+# Từ khóa trong tên địa điểm -> tranh minh họa. Xét từ trên xuống, khớp cái nào trước dùng cái đó.
+KIND_WORDS = [
+    ("song", "chợ nổi|chèo xuồng"), ("ho", "biển hồ|chèo thuyền|kayak"), ("phoco", "đồng hồ"), ("bien", "vũng chùa|cửa hội|lăng cô"), ("nui", "đồi chè|đồi thông"), ("lang", "làng cổ|làng chài|bản làng"),
+    ("lehoi", "lễ hội|festival|hội|làng chèo|múa rối|rối nước|hát|show|nghe|đờn ca|cồng chiêng|võ cổ truyền|tuồng|cải lương|ca huế|nhã nhạc"),
+    ("nhatho", "nhà thờ|thánh địa la vang|tòa giám mục|đan viện"),
+    ("cho", "chợ|vincom|phố đi bộ|phố đêm|đường sách|lotte|aeon"),
+    ("chua", "chùa|đền|đình|miếu|phủ dầy|phủ tây hồ|thiền viện|tịnh xá|tòa thánh|tháp|lăng|phật|văn miếu|thánh đường|đàn nam giao|quán thánh"),
+    ("thac", "thác|suối"),
+    ("hang", "hang|động|thẩm ồm|ngũ động|hầm|địa đạo|thạch động"),
+    ("vuichoi", "vinwonders|vinpearl|công viên|sun world|asia park|safari|khu vui chơi|happy land|máng trượt|zipline|water park|novaworld|grand world|mộc châu island|ecopark|flamingo|cáp treo"),
+    ("cau", "cầu"),
+    ("rung", "vườn quốc gia|rừng|khu bảo tồn|sân chim|vườn chim|hàng thông|trekking|xem thú|xem linh trưởng"),
+    ("bien", "biển|bãi|đảo|hòn|cù lao xanh|vịnh|mũi|gành|ghềnh|rạn|lặn|hải đăng|lướt ván|eo gió|kỳ co|đồi cát|trượt cát|câu mực"),
+    ("ho", "hồ|đầm|phá|kayak|đập|thủy điện"),
+    ("ditich", "quảng trường|bảo tàng|dinh|di tích|nhà tù|nhà đày|nhà|thành|căn cứ|tượng đài|tượng|nghĩa trang|mộ|chiến khu|cột mốc|cột cờ|ngã ba|truông bồn|đại nội|biệt thự|ngục|bệnh xá|khu lưu niệm|chiến thắng"),
+    ("song", "chèo|cồn|cù lao|sông|chợ nổi|kênh|du thuyền|vườn trái cây|đi thuyền|đi xuồng"),
+    ("lang", "làng|bản|buôn|sóc|lò|cánh đồng|vườn"),
+    ("nui", "núi|đèo|đỉnh|đồi|cao nguyên|thung lũng|săn mây|dốc|leo|ruộng bậc thang|dù lượn|cổng trời"),
+    ("phoco", "phố"),
+]
+SPECIAL_KINDS = 6  # mấy dòng đầu là trường hợp đặc biệt, xét trước cả chữ đầu tiên
+
+# Chữ đầu tiên đã nói rõ loại địa điểm thì theo chữ đó ("Hồ Thác Bà" là hồ, không phải thác)
+FIRST_WORDS = {
+    "hồ": "ho", "đầm": "ho", "thác": "thac", "suối": "thac", "biển": "bien", "bãi": "bien",
+    "đảo": "bien", "hòn": "bien", "vịnh": "bien", "mũi": "bien", "chùa": "chua", "đền": "chua",
+    "đình": "chua", "miếu": "chua", "tháp": "chua", "hang": "hang", "động": "hang",
+    "đồi": "nui", "núi": "nui", "đỉnh": "nui", "đèo": "nui", "săn": "nui", "leo": "nui",
+}
+
+
+@st.cache_data
+def scene_for_place(place, province):
+    """Chọn tranh hợp với loại địa điểm; không rõ loại thì dùng tranh của tỉnh."""
+    text = " " + re.sub(r"[^\w]+", " ", place.lower()) + " "
+    for name in ("hội an", "hội quán", "hồ chí minh", "điện biên phủ"):
+        text = text.replace(name, "")
+    for scene, words in KIND_WORDS[:SPECIAL_KINDS]:
+        if any(f" {w} " in text for w in words.split("|")):
+            return scene
+    first = FIRST_WORDS.get(text.split()[0] if text.split() else "")
+    if first:
+        return first
+    for scene, words in KIND_WORDS[SPECIAL_KINDS:]:
+        if any(f" {w} " in text for w in words.split("|")):
+            return scene
+    return scene_for(province)
+
+
+FOOD_SCENES = (
+    ("douong", "rượu cà trà sữa mật"),
+    ("traicay", "bưởi cam hồng na nho mận táo vải nhãn xoài sầu dừa chuối dâu hạt quýt chôm dưa vú thanh mãng gạo"),
+    ("monan", "bún phở cháo canh lẩu súp mì miến hủ"),
+)
+
+
+def scene_for_food(name):
+    """Tranh cho món chưa có ảnh: tô, đĩa, đồ uống hay trái cây."""
+    first = name.lower().split()[0]
+    if name.lower().startswith(("cà đắng", "cà pháo")):
+        return "diaan"
+    for scene, words in FOOD_SCENES:
+        if first in words.split():
+            return scene
+    return "diaan"
+
+
+APP_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Phudu:wght@600;700;800&display=swap');
+
+:root {
+    --bien-dam: #12383D; --bien: #1F6F6B; --suong: #F2F7F4; --vien: #D3E2DB;
+    --den-long: #C8402A; --lua: #F2B33D; --chu: #17353A; --chu-phu: #4C676A;
+    --tieu-de: 'Phudu', 'Be Vietnam Pro', 'Segoe UI', sans-serif;
+}
+
+/* ===== Nền và chữ chung ===== */
+.stApp { background: var(--suong); color: var(--chu); }
+.stApp, .stApp p, .stApp label, [data-testid="stMarkdownContainer"], .stApp input, .stApp textarea, .stApp button {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', sans-serif;
+}
+[data-testid="stHeader"] { background: transparent; }
+.block-container { padding-top: 3.6rem; padding-bottom: 3rem; max-width: 1180px; }
+
+/* ===== Menu bên trái ===== */
+[data-testid="stSidebar"] { background: var(--bien-dam); border-right: 0; }
+[data-testid="stSidebar"] * { color: #E4F0EB; }
+.brand { font-family: var(--tieu-de); font-size: 30px; font-weight: 800; line-height: 1; color: #fff; }
+.brand span { color: var(--lua) !important; }
+.brand-sub { font-size: 13px; color: #A9C7C0 !important; margin: 8px 0 18px; }
+[data-testid="stSidebar"] .stRadio, [data-testid="stSidebar"] .stRadio > div,
+[data-testid="stSidebar"] [class*="st-key-nav_page"], [data-testid="stSidebar"] [role="radiogroup"] > * { width: 100% !important; }
+[data-testid="stSidebar"] [role="radiogroup"] { gap: 6px; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    width: 100%; margin: 0; padding: 11px 14px; border-radius: 10px; cursor: pointer;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label div:not(:has(p)):not(p *):not(:has(input)) { display: none; }
+[data-testid="stSidebar"] [role="radiogroup"] label p { font-size: 15px; font-weight: 500; }
+[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: rgba(255,255,255,.08); }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background: var(--lua); }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p { color: var(--bien-dam); font-weight: 700; }
+
+/* ===== Tranh bìa đầu trang ===== */
+.hero {
+    min-height: 250px; border-radius: 22px; overflow: hidden; margin-bottom: 20px;
+    padding: 34px 40px; display: flex; flex-direction: column; justify-content: center;
+    background-size: cover; background-position: 100% 60%;
+}
+.hero.big { min-height: 370px; }
+.hero .t { font-family: var(--tieu-de); font-weight: 800; font-size: 44px; line-height: 1.12; color: #fff; max-width: 540px; text-wrap: balance; }
+.hero.big .t { font-size: 62px; }
+.hero .s { font-size: 16px; line-height: 1.6; color: #F1F7F4; max-width: 430px; margin-top: 12px; }
+
+/* ===== Dải số liệu ===== */
+.stats, .ticket, .tcard, .poster, .pcard, .cost { margin-bottom: 14px; }
+.days-weather { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 12px; margin-bottom: 10px; }
+.days-weather > div { background: #fff; border: 1px solid var(--vien); border-radius: 14px; padding: 14px 16px; font-size: 13px; line-height: 1.5; color: var(--chu-phu); }
+.days-weather > div.usual { background: transparent; border-style: dashed; border-color: #A9C4BB; }
+.days-weather b { display: block; font-size: 14px; color: var(--chu); }
+.days-weather .sky { font-size: 30px; line-height: 1.3; margin-top: 6px; }
+.days-weather .deg { font-size: 20px; font-weight: 700; color: var(--bien); }
+.days-weather .warn { color: var(--den-long); font-weight: 600; }
+.day-weather { font-size: 14px; color: var(--chu-phu); margin-bottom: 10px; }
+.stats { display: flex; flex-wrap: wrap; background: #fff; border: 1px solid var(--vien); border-radius: 16px; }
+.stats > div { flex: 1 1 150px; padding: 16px 22px; }
+.stats > div + div { border-left: 1px dashed var(--vien); }
+.stats .l { font-size: 13px; color: var(--chu-phu); }
+.stats .v { font-size: 23px; font-weight: 700; color: var(--bien); margin-top: 3px; white-space: nowrap; }
+
+.section-title {
+    font-family: var(--tieu-de); font-weight: 700; font-size: 27px; line-height: 1.2;
+    color: var(--bien-dam); margin: 26px 0 14px;
+}
+
+/* ===== Bưu ảnh điểm đến ===== */
+.poster {
+    height: 235px; border-radius: 16px; background-size: cover; background-position: 69% 50%;
+    display: flex; align-items: flex-end; overflow: hidden;
+}
+.poster > div { width: 100%; padding: 46px 16px 13px; background: linear-gradient(transparent, rgba(10,38,42,.88)); }
+.poster .n { font-family: var(--tieu-de); font-weight: 700; font-size: 25px; line-height: 1.1; color: #fff; }
+.poster .d { font-size: 13px; color: #E4F0EB; margin-top: 3px; }
+
+/* ===== Vé hành trình ===== */
+.ticket { display: flex; background: #fff; border: 1px solid var(--vien); border-radius: 16px; overflow: hidden; }
+.ticket .pic { flex: 0 0 26%; min-height: 150px; background-size: cover; background-position: 69% 50%; }
+.ticket .info { flex: 1; min-width: 0; padding: 18px 22px; }
+.ticket .stub { flex: 0 0 185px; padding: 18px 20px; border-left: 2px dashed var(--vien); }
+.dest { font-family: var(--tieu-de); font-weight: 700; font-size: 27px; line-height: 1.15; color: var(--bien-dam); overflow-wrap: anywhere; }
+.tname { font-size: 15px; color: var(--chu-phu); margin-top: 3px; overflow-wrap: anywhere; }
+.kv { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-top: 14px; }
+.kv small, .stub small { display: block; font-size: 12px; color: var(--chu-phu); }
+.kv b, .stub b { font-size: 15px; font-weight: 600; color: var(--chu); }
+.stub b.money { font-size: 18px; color: var(--den-long); }
+.tbadge { display: inline-block; padding: 4px 12px; border-radius: 99px; font-size: 12px; font-weight: 600; margin-bottom: 14px; }
+
+.tcard { background: #fff; border: 1px solid var(--vien); border-radius: 18px; overflow: hidden; margin-top: 8px; }
+.tcard .pic { height: 150px; background-size: cover; background-position: 69% 50%; padding: 14px; text-align: right; }
+.tcard .body { padding: 16px 20px 18px; }
+.tcard .cut { border-top: 2px dashed var(--vien); margin: 16px -20px 0; padding: 0 20px; }
+.tbar { background: #E4EEE9; border-radius: 99px; height: 7px; overflow: hidden; margin-top: 16px; }
+.tbar > div { height: 100%; border-radius: 99px; }
+.tbar-label { color: var(--chu-phu); font-size: 13px; margin-top: 6px; }
+
+/* ===== Khám phá ===== */
+.phead {
+    border-radius: 16px; min-height: 120px; padding: 20px 24px; margin: 26px 0 6px;
+    display: flex; justify-content: space-between; align-items: flex-end; gap: 16px;
+    background-size: cover; background-position: 100% 62%;
+}
+.phead .pn { font-family: var(--tieu-de); font-weight: 700; font-size: 32px; line-height: 1.1; color: #fff; }
+.phead .pa { font-size: 13px; color: #E4F0EB; margin-top: 5px; max-width: 480px; }
+.phead .rb { background: #fff; color: var(--bien-dam); padding: 6px 14px; border-radius: 99px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.pcard {
+    background: #fff; border: 1px solid var(--vien); border-radius: 14px; margin-top: 6px; overflow: hidden;
+}
+.pcard .row { padding: 13px 16px; display: flex; gap: 13px; align-items: flex-start; min-height: 190px; }
+.photo { position: relative; height: 158px; background-size: cover; background-position: 50% 50%; overflow: hidden; }
+.photo .of {
+    position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px); padding: 3px 9px; border-radius: 99px;
+    background: rgba(255, 255, 255, .92); color: #17353A; font-size: 11.5px; line-height: 1.45;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.photo .real { position: absolute; inset: 0; background-size: cover; background-position: 50% 40%; }
+.stApp .photo .by {
+    position: absolute; right: 0; bottom: 0; max-width: 100%; padding: 3px 8px; font-size: 11px; line-height: 1.3;
+    color: #fff; background: rgba(10,38,42,.72); border-top-left-radius: 8px; text-decoration: none;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.big > .photo { height: 210px; border-radius: 12px; margin-bottom: 14px; }
+.pemoji { width: 46px; height: 46px; border-radius: 50%; flex: 0 0 46px; display: flex; align-items: center; justify-content: center; font-size: 22px; }
+.pname { font-weight: 600; font-size: 15px; line-height: 1.35; color: var(--chu); }
+.pcat { font-size: 13px; font-weight: 500; margin-top: 2px; }
+
+.pprice { font-size: 13px; line-height: 1.4; color: var(--chu-phu); margin-top: 2px; }
+.paddr { font-size: 13px; line-height: 1.4; margin-top: 4px; }
+.paddr a { color: var(--bien); text-decoration: none; }
+.paddr a:hover { text-decoration: underline; }
+.addr-tip { border: 1px solid #CFE0DC; border-radius: 12px; padding: 14px 18px; margin-bottom: 14px; font-size: 15px; }
+.addr-tip .l, .addr-tip .n { font-size: 13px; color: var(--chu-phu); }
+.addr-tip .v { margin: 4px 0; line-height: 1.45; }
+.addr-tip a { color: var(--bien); font-weight: 600; white-space: nowrap; }
+.price-tip { background: #FDF3DA; border-radius: 12px; padding: 14px 18px; margin-bottom: 14px; }
+.price-tip .l, .price-tip .n { font-size: 13px; color: #6B4A08; }
+.price-tip .v { font-size: 20px; font-weight: 700; color: var(--den-long); margin: 2px 0; }
+
+/* ===== Chi phí ===== */
+.cost { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.cost > div { background: #fff; border: 1px solid var(--vien); border-radius: 14px; padding: 13px 16px; display: flex; gap: 12px; align-items: center; }
+.cost small { display: block; font-size: 13px; color: var(--chu-phu); }
+.cost b { font-size: 16px; font-weight: 600; color: var(--chu); }
+
+/* ===== Lịch trình: đường đi nối các điểm dừng ===== */
+.stop { display: flex; gap: 16px; position: relative; padding-bottom: 6px; }
+.stop .when { flex: 0 0 54px; text-align: right; padding-top: 11px; font-weight: 700; font-size: 15px; color: var(--bien); }
+.stop .when small { display: block; font-weight: 400; font-size: 12px; color: var(--chu-phu); }
+.stop .pin { flex: 0 0 38px; height: 38px; margin-top: 4px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 18px; z-index: 1; }
+.stop::before { content: ""; position: absolute; left: 88px; top: 46px; bottom: -22px; border-left: 2px dotted #8FB8AE; }
+.stop.last::before { display: none; }
+.stop .what { flex: 1; min-width: 0; padding: 6px 0 12px; }
+.activity-name { font-weight: 600; font-size: 17px; color: var(--chu); overflow-wrap: anywhere; }
+.activity-info { font-size: 14px; color: var(--chu-phu); margin-top: 2px; }
+.leg { font-size: 13px; color: var(--chu-phu); margin-top: 12px; }
+.leg a { color: var(--bien); font-weight: 600; white-space: nowrap; }
+.leg .late { color: var(--den-long); font-weight: 600; margin-top: 2px; }
+.activity-note { font-size: 14px; color: #6B4A08; background: #FDF3DA; padding: 8px 12px; border-radius: 8px; margin-top: 8px; overflow-wrap: anywhere; }
+
+/* ===== Nút, ô nhập, khung ===== */
+.stApp button[kind^="primary"], .stApp button[kind^="secondary"] {
+    border-radius: 10px; min-height: 42px;
+}
+.stApp button[kind^="primary"] { background: var(--den-long); border-color: var(--den-long); }
+.stApp button[kind^="primary"], .stApp button[kind^="primary"] p { color: #fff; font-weight: 600; }
+.stApp button[kind^="primary"]:hover { background: #A93220; border-color: #A93220; }
+.stApp button[kind^="secondary"] { background: #fff; border-color: #A9C7C0; }
+.stApp button[kind^="secondary"], .stApp button[kind^="secondary"] p { color: var(--bien-dam); font-weight: 600; }
+.stApp button[kind^="secondary"]:hover { background: #E3F0EB; border-color: var(--bien); }
+.stApp button:disabled { opacity: .5; }
+[data-testid="stWidgetLabel"] p { font-weight: 500; }
+[data-testid="stForm"], [data-testid="stExpander"] details { background: #fff; border-color: var(--vien); border-radius: 16px; }
+[data-testid="stExpander"] summary p { font-weight: 600; font-size: 16px; }
+.foot { text-align: center; font-size: 13px; color: var(--chu-phu); padding-top: 34px; }
+
+@media (max-width: 760px) {
+    .hero, .hero.big { min-height: 300px; padding: 26px 22px; justify-content: flex-start; background-position: 74% 100%; }
+    .hero { box-shadow: inset 0 190px 90px -40px rgba(10,44,48,.75); }
+    .hero .t, .hero.big .t { font-size: 38px; }
+    .ticket { flex-direction: column; }
+    .ticket .pic { flex: 0 0 110px; min-height: 110px; }
+    .ticket .stub { flex: auto; border-left: 0; border-top: 2px dashed var(--vien); }
+    .phead { flex-direction: column; align-items: flex-start; }
+    .stats > div + div { border-left: 0; }
+}
+</style>
+"""
+
+
+def show_html(markup):
+    """Hiển thị HTML; gộp thành một dòng để Markdown không hiểu nhầm là code."""
+    st.markdown(" ".join(line.strip() for line in markup.splitlines()),
+                unsafe_allow_html=True)
+
+
+def hero(scene, title, text, big=False):
+    shade = "linear-gradient(90deg, rgba(10,44,48,.9), rgba(10,44,48,.74) 32%, rgba(10,44,48,.3) 54%, transparent 74%)"
+    show_html(f"""
+    <div class="hero{' big' if big else ''}"
+         style="background-image:{shade},url('{_scene_uri(SCENES[scene]())}')">
+        <div class="t">{title}</div>
+        <div class="s">{text}</div>
+    </div>
+    """)
+
+
+def stats_strip(stats):
+    show_html('<div class="stats">' + "".join(
+        f'<div><div class="l">{label}</div><div class="v">{value}</div></div>'
+        for label, value in stats) + "</div>")
+
+
+def section_title(text):
+    show_html(f'<div class="section-title">{text}</div>')
+
+
+@st.cache_data
+def scene_css():
+    """Mỗi tranh một class, để không phải lặp lại tranh trong từng thẻ."""
+    return "<style>" + "".join(
+        f".tranh-{key}{{background-image:url('{_scene_uri(draw())}')}}"
+        for key, draw in SCENES.items()) + "</style>"
+
+
+# Ảnh thật lấy từ Wikimedia Commons, lưu trong tệp này:
+# {"tên địa điểm" (hoặc "tên|tỉnh" khi trùng tên): {"img": link ảnh, "page": trang gốc, "by": tác giả và giấy phép}}
+# Có thêm "of" nghĩa là mượn ảnh của nơi/món cùng loại, trên thẻ sẽ ghi rõ "Ảnh minh họa"
+PHOTO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hinh_anh.json")
+
+
+@st.cache_data
+def _read_photos(modified):
+    try:
+        with open(PHOTO_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def photo_html(place, province, category):
+    """Ảnh của địa điểm; chưa có ảnh hoặc mất mạng thì hiện tranh minh họa."""
+    modified = os.path.getmtime(PHOTO_FILE) if os.path.exists(PHOTO_FILE) else 0
+    photos = _read_photos(modified)
+    photo = photos.get(f"{place}|{province}") or photos.get(place)
+    if category == "food":
+        scene = scene_for_food(place)
+    elif category == "resorts":
+        scene = "nghiduong"
+    else:
+        scene = scene_for_place(place, province)
+    label = html.escape(place, quote=True)
+    if not photo:
+        return f'<div class="photo tranh-{scene}" role="img" aria-label="Tranh minh họa {label}"></div>'
+    img, page, by = (html.escape(photo[k], quote=True) for k in ("img", "page", "by"))
+    tag = f'<span class="of">Ảnh minh họa: {html.escape(photo["of"])}</span>' if photo.get("of") else ""
+    return (
+        f'<div class="photo tranh-{scene}"><div class="real" role="img" aria-label="{label}" '
+        f'style="background-image:url(&quot;{img}&quot;)"></div>{tag}'
+        f'<a class="by" href="{page}" target="_blank">Ảnh: {by}</a></div>')
+
+
+def scene_style(destination, shade=""):
+    uri = _scene_uri(SCENES[scene_for(destination)]())
+    return f"background-image:{shade + ',' if shade else ''}url('{uri}')"
+
+
 # ==================== PAGE 1: HOME ====================
 
 def go_to_trips():
@@ -1357,168 +2095,28 @@ def go_to_explore():
     st.session_state.nav_page = "🔍 Khám phá địa điểm"
 
 
-def go_to_schedule():
+def go_to_schedule(trip_id=None):
+    if trip_id:
+        st.session_state.schedule_trip_select = trip_id
     st.session_state.nav_page = "📅 Lập lịch trình"
+
+
+def explore_place(name):
+    st.session_state.explore_search = name
+    st.session_state.nav_page = "🔍 Khám phá địa điểm"
+
+
+# Bưu ảnh gợi ý trên trang chủ: (tên, mô tả)
+HOME_POSTERS = [
+    ("Hạ Long", "Du thuyền giữa núi đá vôi"),
+    ("Sa Pa", "Ruộng bậc thang và biển mây"),
+    ("Hội An", "Phố cổ mùa đèn lồng"),
+    ("Phú Quốc", "Biển xanh và hàng dừa"),
+]
 
 
 
 def page_home(data):
-    # ==================== CSS ====================
-    st.markdown("""
-    <style>
-    .stApp {
-        background-color: #f3f7fd;
-    }
-
-    .block-container {
-        padding-top: 2rem;
-        padding-bottom: 2rem;
-    }
-
-    .hero {
-        background: linear-gradient(120deg, #0756a8, #1688e8);
-        padding: 35px;
-        border-radius: 20px;
-        color: white;
-        margin-bottom: 25px;
-        box-shadow: 0 8px 25px rgba(0, 80, 160, 0.15);
-    }
-
-    .hero h1 {
-        color: white;
-        font-size: 35px;
-        font-weight: 800;
-    }
-
-    .hero p {
-        color: #e5f2ff;
-        font-size: 16px;
-    }
-
-    .stat-card {
-        background: white;
-        padding: 22px;
-        border-radius: 16px;
-        border: 1px solid #e1eaf5;
-        box-shadow: 0 3px 12px rgba(0, 50, 100, 0.05);
-        min-height: 120px;
-    }
-
-    .stat-title {
-        color: #64748b;
-        font-size: 14px;
-    }
-
-    .stat-number {
-        color: #0756a8;
-        font-size: 28px;
-        font-weight: 800;
-        margin-top: 8px;
-    }
-
-    .section-title {
-        color: #123b66;
-        font-size: 22px;
-        font-weight: 750;
-        margin-top: 25px;
-        margin-bottom: 12px;
-    }
-
-    .trip-card {
-        background: white;
-        padding: 18px;
-        border-radius: 15px;
-        border: 1px solid #e1eaf5;
-        margin-bottom: 10px;
-    }
-
-    div.stButton > button {
-        border-radius: 10px;
-        font-weight: 600;
-    }
-
-/* ===== FIX TOÀN BỘ CHỮ BỊ MỜ TRONG NỘI DUNG ===== */
-
-/* Chữ trong nội dung Markdown */
-.stApp [data-testid="stMarkdownContainer"] p,
-.stApp [data-testid="stMarkdownContainer"] span,
-.stApp [data-testid="stMarkdownContainer"] div,
-.stApp [data-testid="stMarkdownContainer"] strong {
-    color: #344054 !important;
-}
-
-/* Tiêu đề */
-.stApp [data-testid="stMarkdownContainer"] h1,
-.stApp [data-testid="stMarkdownContainer"] h2,
-.stApp [data-testid="stMarkdownContainer"] h3 {
-    color: #0756a8 !important;
-}
-
-/* Chữ hiển thị số liệu */
-.stApp [data-testid="stMetricLabel"],
-.stApp [data-testid="stMetricValue"] {
-    color: #123b66 !important;
-}
-
-/* Giữ chữ trắng trong phần banner xanh */
-.stApp .hero,
-.stApp .hero h1,
-.stApp .hero p {
-    color: white !important;
-}
-
-
-
-/* ===== FIX CHỮ TRANG CHỦ - ƯU TIÊN CAO ===== */
-
-/* Chữ tất cả các nút */
-.stApp div.stButton > button,
-.stApp div.stButton > button *,
-.stApp div.stButton > button p {
-    color: #FFFFFF !important;
-    font-weight: 700 !important;
-    opacity: 1 !important;
-    -webkit-text-fill-color: #FFFFFF !important;
-}
-
-/* Nút tạo chuyến đi */
-.stApp div.stButton > button[kind="primary"] {
-    background-color: #D64050 !important;
-    color: #FFFFFF !important;
-}
-
-/* Nút khám phá và lập lịch trình */
-.stApp div.stButton > button[kind="secondary"] {
-    background-color: #292724 !important;
-    color: #FFFFFF !important;
-}
-
-/* Khung thông báo chuyến đi gần đây */
-.stApp [data-testid="stAlert"] {
-    background-color: #1E293B !important;
-}
-
-/* Ép chữ bên trong thông báo thành trắng sáng */
-.stApp [data-testid="stAlert"] *,
-.stApp [data-testid="stAlert"] p,
-.stApp [data-testid="stAlert"] span {
-    color: #FFFFFF !important;
-    -webkit-text-fill-color: #FFFFFF !important;
-    font-weight: 600 !important;
-    opacity: 1 !important;
-}
-
-/* Chữ phụ */
-.stApp [data-testid="stCaptionContainer"] {
-    color: #475569 !important;
-    opacity: 1 !important;
-}
-
-
-
-    </style>
-    """, unsafe_allow_html=True)
-
     trips = sorted(
         data.get("trips", []),
         key=lambda t: t.get("created_at", ""),
@@ -1526,16 +2124,9 @@ def page_home(data):
     )
 
     # ==================== HERO ====================
-    st.markdown("""
-    <div class="hero">
-        <p>YOUR JOURNEY STARTS HERE</p>
-        <h1>✈️ Travel Planner</h1>
-        <p>
-            Lên kế hoạch, khám phá những vùng đất mới
-            và quản lý chuyến đi của bạn tại một nơi.
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
+    hero("vinh", "Hôm nay mình đi đâu?",
+         "Tìm điểm đến, xếp lịch từng ngày và giữ ngân sách "
+         "cho chuyến đi của bạn.", big=True)
 
     # ==================== STATISTICS ====================
     total_trips = len(trips)
@@ -1556,31 +2147,14 @@ def page_home(data):
         for trip in trips
     )
 
-    st.markdown('<div class="section-title">📊 Tổng quan hoạt động</div>',
-                unsafe_allow_html=True)
-
-    c1, c2, c3, c4 = st.columns(4)
-
-    stats = [
-        (c1, "✈️ Tổng chuyến đi", total_trips),
-        (c2, "📍 Hoạt động đã lên lịch", total_places),
-        (c3, "👥 Tổng thành viên", total_members),
-        (c4, "💰 Tổng ngân sách", f"{total_budget:,.0f} đ")
-    ]
-
-    for col, label, value in stats:
-        with col:
-            st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-title">{label}</div>
-                <div class="stat-number">{value}</div>
-            </div>
-            """, unsafe_allow_html=True)
+    stats_strip([
+        ("Chuyến đi", total_trips),
+        ("Hoạt động đã lên lịch", total_places),
+        ("Thành viên", total_members),
+        ("Tổng ngân sách", f"{total_budget:,.0f} đ"),
+    ])
 
     # ==================== QUICK ACTIONS ====================
-    st.markdown('<div class="section-title">⚡ Truy cập nhanh</div>',
-                unsafe_allow_html=True)
-
     c1, c2, c3 = st.columns(3)
 
     with c1:
@@ -1606,142 +2180,58 @@ def page_home(data):
         )
 
     # ==================== RECENT TRIPS ====================
-    st.markdown('<div class="section-title">🧳 Chuyến đi gần đây</div>',
-                unsafe_allow_html=True)
+    section_title("Chuyến đi gần đây")
 
     if trips:
         for trip in trips[:3]:
-            with st.container(border=True):
-                c1, c2 = st.columns([4, 1])
-
-                with c1:
-                    st.markdown(f"### ✈️ {trip['name']}")
-                    st.write(f"📍 {trip['destination']}")
-                    st.caption(
-                        f"📅 {trip['start_date']} → {trip['end_date']}"
-                    )
-                    st.write(
-                        f"💰 Ngân sách: {trip.get('budget', 0):,.0f} VNĐ"
-                    )
-
-                with c2:
-                    st.write("")
-                    st.write("")
-                    st.button(
-                        "📅 Xem lịch trình",
-                        key=f"home_schedule_{trip['id']}",
-                        use_container_width=True,
-                        on_click=go_to_schedule
-                    )
+            show_html(trip_ticket_html(trip))
+            st.button(
+                "📅 Xem lịch trình",
+                key=f"home_schedule_{trip['id']}",
+                on_click=go_to_schedule, args=(trip["id"],)
+            )
     else:
         st.info("Bạn chưa có chuyến đi nào. Hãy tạo chuyến đi đầu tiên!")
 
     # ==================== EXPLORE DESTINATIONS ====================
-    st.markdown('<div class="section-title">🌍 Khám phá điểm đến</div>',
-                unsafe_allow_html=True)
+    section_title("Gợi ý điểm đến")
 
-    st.write("Chọn một thành phố để tìm kiếm các địa điểm thú vị.")
+    for col, (name, desc) in zip(st.columns(4), HOME_POSTERS):
+        with col:
+            show_html(f"""
+            <div class="poster" style="{scene_style(name)}">
+                <div><div class="n">{name}</div><div class="d">{desc}</div></div>
+            </div>
+            """)
+            st.button(f"Khám phá {name}", key=f"poster_{name}",
+                      use_container_width=True,
+                      on_click=explore_place, args=(name,))
 
     cities = list(DESTINATIONS.keys())
 
     st.selectbox(
-        "📍 Chọn thành phố",
+        "📍 Hoặc chọn tỉnh/thành khác",
         cities,
         key="home_city"
     )
 
     st.button(
-        "🔎 Khám phá thành phố này",
+        "🔎 Khám phá tỉnh/thành này",
         use_container_width=True,
         type="primary",
         on_click=go_to_explore
     )
 
     # ==================== FOOTER ====================
-    st.markdown("---")
-    st.markdown(
-        "<center style='color:#718096;'>"
-        "✈️ Travel Planner | Plan your trip, enjoy your journey!"
-        "</center>",
-        unsafe_allow_html=True
-    )
-
+    show_html('<div class="foot">Travel Planner. Chúc bạn có một chuyến đi vui!</div>')
 
 
 # ==================== PAGE 2: EXPLORE ====================
-EXPLORE_CSS = """
-<style>
-.stApp { background-color: #f3f7fd; }
-.block-container { padding-top: 2rem; padding-bottom: 2rem; }
-
-.hero {
-    background: linear-gradient(120deg, #0756a8, #1688e8);
-    padding: 35px; border-radius: 20px; color: white;
-    margin-bottom: 25px; box-shadow: 0 8px 25px rgba(0, 80, 160, 0.15);
-}
-.hero h1 { color: white; font-size: 35px; font-weight: 800; }
-.hero p { color: #e5f2ff; font-size: 16px; }
-
-.stat-card {
-    background: white; padding: 22px; border-radius: 16px;
-    border: 1px solid #e1eaf5; box-shadow: 0 3px 12px rgba(0, 50, 100, 0.05);
-    min-height: 120px;
-}
-.stat-title { color: #64748b; font-size: 14px; }
-.stat-number { color: #0756a8; font-size: 28px; font-weight: 800; margin-top: 8px; }
-
-.section-title {
-    color: #123b66; font-size: 22px; font-weight: 750;
-    margin-top: 25px; margin-bottom: 12px;
-}
-
-.phead {
-    background: linear-gradient(120deg, #0756a8, #1688e8);
-    color: white; border-radius: 16px; padding: 16px 22px;
-    margin: 26px 0 12px; display: flex; justify-content: space-between;
-    align-items: center; box-shadow: 0 6px 18px rgba(0, 80, 160, 0.14);
-}
-.phead .pn { font-size: 20px; font-weight: 800; }
-.phead .pa { font-size: 13px; color: #d6e9ff; margin-top: 3px; }
-.phead .pr { text-align: right; font-size: 13px; color: #e5f2ff; }
-.phead .rb {
-    display: inline-block; background: rgba(255,255,255,.18);
-    padding: 3px 12px; border-radius: 999px; font-weight: 700; margin-bottom: 4px;
-}
-
-.pcard {
-    background: white; border: 1px solid #e1eaf5; border-radius: 14px;
-    padding: 14px 16px; display: flex; gap: 12px; align-items: center;
-    box-shadow: 0 2px 8px rgba(0, 50, 100, 0.05); margin-top: 6px;
-    min-height: 74px;
-}
-.pemoji {
-    width: 42px; height: 42px; border-radius: 12px; flex: 0 0 42px;
-    display: flex; align-items: center; justify-content: center; font-size: 21px;
-}
-.pname { color: #123b66; font-weight: 700; font-size: 15px; line-height: 1.3; }
-.pcat { display: inline-block; margin-top: 4px; padding: 2px 10px;
-        border-radius: 999px; font-size: 11px; font-weight: 700; }
-
-/* Nhãn ô nhập liệu: ép màu đậm để không chìm trên nền sáng */
-[data-testid="stWidgetLabel"],
-[data-testid="stWidgetLabel"] p,
-[data-testid="stWidgetLabel"] label,
-.stTextInput label, .stNumberInput label, .stDateInput label,
-.stSelectbox label, .stTextArea label, .stTimeInput label {
-    color: #123b66 !important;
-    font-weight: 600;
-}
-
-div.stButton > button { border-radius: 10px; font-weight: 600; }
-</style>
-"""
-
 EXPLORE_CATS = {
-    "attractions": ("🏛️", "Tham quan", "#e6f1fd", "#0756a8"),
-    "food": ("🍜", "Ăn uống", "#fdebed", "#d6404f"),
-    "entertainment": ("🎢", "Vui chơi", "#fff4e0", "#b26a00"),
-    "resorts": ("🏨", "Nghỉ dưỡng", "#e8eaf6", "#123b66"),
+    "attractions": ("🏛️", "Tham quan", "#DDEFEA", "#1F6F6B"),
+    "food": ("🍜", "Ăn uống", "#FBE3DC", "#B23621"),
+    "entertainment": ("🎢", "Vui chơi", "#FDF0CF", "#8A5B00"),
+    "resorts": ("🏨", "Nghỉ dưỡng", "#E3E9F3", "#34507A"),
 }
 EXPLORE_CAT_FILTER = {
     "Tất cả": None,
@@ -1752,6 +2242,21 @@ EXPLORE_CAT_FILTER = {
 }
 EXPLORE_REGION_FILTER = ["Tất cả", "Miền Bắc", "Miền Trung & Tây Nguyên", "Miền Nam"]
 EXPLORE_PER_PAGE = 4  # số tỉnh/thành mỗi trang
+EXPLORE_PREVIEW = 12  # số địa điểm hiện sẵn cho mỗi tỉnh/thành
+
+
+def preview_items(items):
+    """Chọn vài địa điểm hiện trước, chia đều cho các loại đang có."""
+    cats = list(dict.fromkeys(cat for cat, _ in items))
+    quota = EXPLORE_PREVIEW // len(cats)
+    out = []
+    for cat in cats:
+        out += [it for it in items if it[0] == cat][:quota]
+    return out
+
+
+def expand_province(prov):
+    st.session_state.setdefault("explore_open", set()).add(prov)
 
 
 def _norm(text):
@@ -1803,12 +2308,36 @@ def _add_place_form(data, ap):
         f"vào chuyến **{trip['name']}**"
     )
 
+    photo = photo_html(ap["place"], ap["city"], ap.get("category", ""))
+    show_html(f'<div class="big">{photo}</div>')
+
+    price = suggest_price(ap["place"], ap.get("category", ""))
+    if price:
+        source = ("Giá tra trên mạng tháng 12/2026, có thể đã thay đổi."
+                  if price[3] else "Giá ước tính, nên hỏi lại trước khi đi.")
+        show_html(f"""
+        <div class="price-tip">
+            <div class="l">Giá gợi ý cho một người</div>
+            <div class="v">{html.escape(price_text(price))}</div>
+            <div class="n">{source}</div>
+        </div>
+        """)
+
+    show_html(address_box(ap["place"], ap["city"], ap.get("category", "")))
+    shops = place_info(ap["place"], ap["city"]).get("e", [])
+
     with st.form("add_from_explore"):
+
+        shop = None
+        if shops:
+            shop = st.selectbox("🍜 Chọn quán", shops + [None], format_func=shop_text)
 
         day = st.selectbox(
             "📅 Ngày",
             days,
-            format_func=lambda d: f"Ngày {days.index(d) + 1}: {d}"
+            format_func=lambda d: (
+            f"Ngày {days.index(d) + 1}, "
+            f"{datetime.strptime(d, '%Y-%m-%d'):%d/%m/%Y}")
         )
 
         c1, c2 = st.columns(2)
@@ -1845,8 +2374,9 @@ def _add_place_form(data, ap):
         gia_moi_nguoi = st.number_input(
             "💵 Chi phí cho một người (VNĐ)",
             min_value=0,
-            value=0,
-            step=10000
+            value=price_middle(price) if price else 0,
+            step=5000,
+            help="Đã điền sẵn theo giá gợi ý. Bạn có thể sửa lại."
         )
 
         tong_tien = int(so_nguoi * gia_moi_nguoi)
@@ -1879,17 +2409,20 @@ def _add_place_form(data, ap):
         
 
         # Lưu hoạt động và chi phí
-        trip["schedule"][day].append({
-    "id": str(uuid.uuid4()),
-    "start_time": s_str,
-    "end_time": e_str,
-    "name": ap["place"],
-    "location": ap["city"],
-    "note": note,
-    "category": ap.get("category", ""),
-    "price_per_person": int(gia_moi_nguoi),
-    "total_cost": int(gia_moi_nguoi * so_nguoi)
-})
+        activity = {
+            "id": str(uuid.uuid4()),
+            "start_time": s_str,
+            "end_time": e_str,
+            "name": ap["place"],
+            "location": ap["city"],
+            "note": note,
+            "category": ap.get("category", ""),
+            "price_per_person": int(gia_moi_nguoi),
+            "total_cost": int(gia_moi_nguoi * so_nguoi)
+        }
+        if shop:
+            set_shop(activity, shop)
+        trip["schedule"][day].append(activity)
 
         save_data(data)
 
@@ -1915,18 +2448,12 @@ else:
 
 
 def page_explore(data):
-    st.markdown(EXPLORE_CSS, unsafe_allow_html=True)
     trips = data["trips"]
 
     # ==================== HERO ====================
-    st.markdown("""
-    <div class="hero">
-        <p>DISCOVER VIETNAM</p>
-        <h1>🔍 Khám phá địa điểm</h1>
-        <p>Tìm điểm tham quan, món ngon, khu vui chơi và nơi nghỉ dưỡng
-        ở khắp các tỉnh thành Việt Nam, rồi thêm thẳng vào lịch trình của bạn.</p>
-    </div>
-    """, unsafe_allow_html=True)
+    hero("phoco", "Khám phá Việt Nam",
+         "Tìm điểm tham quan, món ngon, khu vui chơi và nơi nghỉ dưỡng, "
+         "rồi thêm thẳng vào lịch trình.")
 
     if "explore_msg" in st.session_state:
         st.success(st.session_state.pop("explore_msg"))
@@ -1951,20 +2478,13 @@ def page_explore(data):
 
     # ==================== STATS ====================
     stats = [
-        ("🗺️ Tỉnh/thành trong cơ sở dữ liệu", len(DESTINATIONS)),
-        ("📍 Tổng số địa điểm",
+        ("Tỉnh/thành", len(DESTINATIONS)),
+        ("Địa điểm",
          sum(len(info.get(c, [])) for info in DESTINATIONS.values()
              for c in EXPLORE_CATS)),
-        ("🔎 Kết quả phù hợp", f"{n_places} / {len(results)} tỉnh"),
+        ("Kết quả phù hợp", f"{n_places} địa điểm, {len(results)} tỉnh"),
     ]
-    for col, (label, value) in zip(st.columns(3), stats):
-        with col:
-            st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-title">{label}</div>
-                <div class="stat-number">{value}</div>
-            </div>
-            """, unsafe_allow_html=True)
+    stats_strip(stats)
 
     if not trips:
         st.info("💡 Bạn chưa có chuyến đi nào. Hãy tạo chuyến đi ở mục "
@@ -1993,10 +2513,9 @@ def page_explore(data):
                                    key=f"explore_page_{total_pages}")
         first = (page_no - 1) * EXPLORE_PER_PAGE
         with p1:
-            st.markdown(
-                f'<div class="section-title">Hiển thị tỉnh/thành '
-                f'{first + 1}–{min(first + EXPLORE_PER_PAGE, len(provs))} '
-                f'trên {len(provs)}</div>', unsafe_allow_html=True)
+            section_title(
+                f'Tỉnh/thành {first + 1}–{min(first + EXPLORE_PER_PAGE, len(provs))} '
+                f'trên {len(provs)}')
     page_provs = provs[(page_no - 1) * EXPLORE_PER_PAGE: page_no * EXPLORE_PER_PAGE]
 
     # ==================== RESULTS ====================
@@ -2006,33 +2525,43 @@ def page_explore(data):
         aka = info.get("aka", [])
         aka_html = (f'<div class="pa">Gồm cả: {html.escape(", ".join(aka))}</div>'
                     if aka else "")
-        st.markdown(f"""
-        <div class="phead">
+        shade = "linear-gradient(90deg, rgba(10,44,48,.92), rgba(10,44,48,.6) 50%, transparent 80%)"
+        show_html(f"""
+        <div class="phead" style="{scene_style(prov, shade)}">
             <div>
-                <div class="pn">📍 {html.escape(prov)}</div>
+                <div class="pn">{html.escape(prov)}</div>
                 {aka_html}
             </div>
-            <div class="pr">
-                <div class="rb">{html.escape(info.get('region', ''))}</div>
-                <div>{len(items)} địa điểm</div>
-            </div>
+            <div class="rb">{html.escape(info.get('region', ''))}, {len(items)} địa điểm</div>
         </div>
-        """, unsafe_allow_html=True)
+        """)
+
+        total = len(items)
+        is_open = prov in st.session_state.get("explore_open", set())
+        if total > EXPLORE_PREVIEW and len(results) > 1 and not is_open:
+            items = preview_items(items)
 
         for row in range(0, len(items), 3):
             cols = st.columns(3)
             for col, (cat, place) in zip(cols, items[row:row + 3]):
                 emoji, cat_label, bg, fg = EXPLORE_CATS[cat]
+                price = suggest_price(place, cat)
+                price_line = html.escape(price_text(price)) if price else ""
                 with col:
-                    st.markdown(f"""
+                    show_html(f"""
                     <div class="pcard">
+                        {photo_html(place, prov, cat)}
+                        <div class="row">
                         <div class="pemoji" style="background:{bg}">{emoji}</div>
                         <div>
                             <div class="pname">{html.escape(place)}</div>
-                            <span class="pcat" style="background:{bg};color:{fg}">{cat_label}</span>
+                            <div class="pcat" style="color:{fg}">{cat_label}</div>
+                            <div class="pprice">{price_line}</div>
+                            {address_line(place, prov, cat)}
+                        </div>
                         </div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    """)
                     if st.button("➕ Thêm vào lịch trình",
                                  key=f"add_{prov}_{cat}_{place}",
                                  use_container_width=True,
@@ -2048,83 +2577,19 @@ def page_explore(data):
                             st.session_state.add_place = ap
                             st.rerun()
 
+        if len(items) < total:
+            st.button(f"Xem tất cả {total} địa điểm ở {prov}",
+                      key=f"more_{prov}", on_click=expand_province, args=(prov,))
+
+    st.caption("Vị trí và địa chỉ: Overture Maps Foundation, © những người đóng góp OpenStreetMap, "
+               "Wikipedia. Địa chỉ ghi theo phường, xã mới. Dữ liệu có thể đã cũ, "
+               "nên bấm vào địa chỉ để xem lại trên Google Maps trước khi đi.")
+
 # ==================== PAGE 3: MY TRIPS ====================
-TRIPS_CSS = """
-<style>
-.stApp { background-color: #f3f7fd; }
-.block-container { padding-top: 2rem; padding-bottom: 2rem; }
-
-.hero {
-    background: linear-gradient(120deg, #0756a8, #1688e8);
-    padding: 35px; border-radius: 20px; color: white;
-    margin-bottom: 25px; box-shadow: 0 8px 25px rgba(0, 80, 160, 0.15);
-}
-.hero h1 { color: white; font-size: 35px; font-weight: 800; }
-.hero p { color: #e5f2ff; font-size: 16px; }
-
-.stat-card {
-    background: white; padding: 22px; border-radius: 16px;
-    border: 1px solid #e1eaf5; box-shadow: 0 3px 12px rgba(0, 50, 100, 0.05);
-    min-height: 120px;
-}
-.stat-title { color: #64748b; font-size: 14px; }
-.stat-number { color: #0756a8; font-size: 28px; font-weight: 800; margin-top: 8px; }
-
-.section-title {
-    color: #123b66; font-size: 22px; font-weight: 750;
-    margin-top: 25px; margin-bottom: 12px;
-}
-
-.tcard {
-    background: white; border-radius: 18px; overflow: hidden;
-    border: 1px solid #e1eaf5; box-shadow: 0 3px 12px rgba(0, 50, 100, 0.06);
-    margin-top: 6px;
-}
-.tcard-cover {
-    padding: 18px 20px; color: white;
-    display: flex; justify-content: space-between; align-items: flex-start;
-}
-.tcard-cover .dest { font-size: 17px; font-weight: 700; }
-.tcard-cover .days { font-size: 13px; opacity: .9; margin-top: 4px; }
-.tbadge {
-    padding: 4px 12px; border-radius: 999px; font-size: 12px;
-    font-weight: 700; white-space: nowrap;
-}
-.tcard-body { padding: 16px 20px 14px; }
-.tcard-body h3 { margin: 0 0 10px; font-size: 19px; color: #123b66; }
-.trow {
-    display: flex; justify-content: space-between;
-    color: #64748b; font-size: 14px; margin: 6px 0;
-}
-.trow b { color: #123b66; }
-.tmoney { color: #d6404f; font-weight: 800; }
-.tbar { background: #e8eff9; border-radius: 99px; height: 8px;
-        overflow: hidden; margin-top: 12px; }
-.tbar > div { height: 100%; border-radius: 99px; }
-.tbar-label { color: #64748b; font-size: 12px; margin-top: 6px; }
-[data-testid="stWidgetLabel"],
-[data-testid="stWidgetLabel"] p,
-[data-testid="stWidgetLabel"] label,
-.stTextInput label, .stNumberInput label, .stDateInput label,
-.stSelectbox label, .stTextArea label, .stTimeInput label {
-    color: #123b66 !important;
-    font-weight: 600;
-}
-div.stButton > button { border-radius: 10px; font-weight: 600; }
-</style>
-"""
-
-TRIP_COVERS = [
-    "linear-gradient(120deg, #0756a8, #1688e8)",
-    "linear-gradient(120deg, #0a4585, #2a9df4)",
-    "linear-gradient(120deg, #d6404f, #f0707b)",
-    "linear-gradient(120deg, #123b66, #1688e8)",
-]
-
 TRIP_STATUS_STYLE = {
-    "Sắp tới": ("#e6f1fd", "#0756a8"),
-    "Đang diễn ra": ("#e4f7ec", "#168a4a"),
-    "Đã kết thúc": ("#eceef2", "#5b6270"),
+    "Sắp tới": ("#FDF0CF", "#7A5000"),
+    "Đang diễn ra": ("#D6F0E2", "#12613F"),
+    "Đã kết thúc": ("#E8ECEB", "#4C5B5C"),
 }
 
 
@@ -2143,56 +2608,95 @@ def trip_status(trip):
     return "Đang diễn ra"
 
 
-def trip_card_html(trip, cover_idx):
+def trip_ticket_html(trip):
+    """Vé hành trình nằm ngang ở trang chủ."""
+    s, e = _trip_dates(trip)
+    status = trip_status(trip)
+    bg, fg = TRIP_STATUS_STYLE[status]
+    n_acts = sum(len(v) for v in trip.get("schedule", {}).values())
+    return f"""
+    <div class="ticket">
+        <div class="pic" style="{scene_style(trip['destination'])}"></div>
+        <div class="info">
+            <div class="dest">{html.escape(trip['destination'])}</div>
+            <div class="tname">{html.escape(trip['name'])}</div>
+            <div class="kv">
+                <div><small>Ngày đi</small><b>{s:%d/%m/%Y}</b></div>
+                <div><small>Ngày về</small><b>{e:%d/%m/%Y}</b></div>
+                <div><small>Hoạt động</small><b>{n_acts}</b></div>
+            </div>
+        </div>
+        <div class="stub">
+            <span class="tbadge" style="background:{bg};color:{fg}">{status}</span>
+            <small>Ngân sách</small>
+            <b class="money">{trip.get('budget', 0):,.0f} đ</b>
+            <small>{trip.get('members', 1)} người</small>
+        </div>
+    </div>
+    """
+
+
+def trip_planned_cost(trip):
+    """Tổng chi phí các hoạt động trong những ngày đi, tính cho cả nhóm."""
+    s, e = _trip_dates(trip)
+    members = int(trip.get("members", 1) or 1)
+    schedule = trip.get("schedule") or {}
+    return members * sum(
+        int(activity.get("price_per_person", 0) or 0)
+        for day, activities in schedule.items()
+        if str(s) <= day <= str(e)
+        for activity in activities or []
+    )
+
+
+def trip_card_html(trip):
     s, e = _trip_dates(trip)
     n_days = (e - s).days + 1
     status = trip_status(trip)
     bg, fg = TRIP_STATUS_STYLE[status]
     budget = trip.get("budget", 0)
-    spent = sum(x.get("amount", 0) for x in trip.get("expenses", []))
+    planned = trip_planned_cost(trip)
     n_acts = sum(len(v) for v in trip.get("schedule", {}).values())
-    pct = min(100, spent / budget * 100) if budget else 0
-    bar_color = "#d6404f" if budget and spent > budget else "#1688e8"
-    name = html.escape(trip["name"])
-    dest = html.escape(trip["destination"])
+    pct = planned / budget * 100 if budget else 0
+    over = bool(budget) and planned > budget
+    bar_color = "#C8402A" if over else "#1F6F6B"
+    cost_label = f"Chi phí dự kiến {planned:,.0f} đ"
+    if over:
+        cost_label += f" (vượt ngân sách {planned - budget:,.0f} đ)"
+    elif budget:
+        cost_label += f" ({pct:.0f}% ngân sách)"
 
     return f"""
     <div class="tcard">
-        <div class="tcard-cover" style="background:{TRIP_COVERS[cover_idx % len(TRIP_COVERS)]}">
-            <div>
-                <div class="dest">📍 {dest}</div>
-                <div class="days">{n_days} ngày</div>
-            </div>
+        <div class="pic" style="{scene_style(trip['destination'])}">
             <span class="tbadge" style="background:{bg};color:{fg}">{status}</span>
         </div>
-        <div class="tcard-body">
-            <h3>✈️ {name}</h3>
-            <div class="trow"><span>📅 Thời gian</span>
-                <b>{s:%d/%m/%Y} → {e:%d/%m/%Y}</b></div>
-            <div class="trow"><span>👥 Thành viên</span>
-                <b>{trip.get('members', 1)} người</b></div>
-            <div class="trow"><span>📍 Hoạt động</span><b>{n_acts}</b></div>
-            <div class="trow"><span>💰 Ngân sách</span>
-                <span class="tmoney">{budget:,.0f} đ</span></div>
-            <div class="tbar"><div style="width:{pct:.0f}%;background:{bar_color}"></div></div>
-            <div class="tbar-label">Đã chi {spent:,.0f} đ ({pct:.0f}% ngân sách)</div>
+        <div class="body">
+            <div class="dest">{html.escape(trip['destination'])}</div>
+            <div class="tname">{html.escape(trip['name'])}</div>
+            <div class="kv">
+                <div><small>Ngày đi</small><b>{s:%d/%m/%Y}</b></div>
+                <div><small>Ngày về</small><b>{e:%d/%m/%Y}</b></div>
+                <div><small>Thời gian</small><b>{n_days} ngày</b></div>
+            </div>
+            <div class="cut"><div class="kv">
+                <div><small>Thành viên</small><b>{trip.get('members', 1)} người</b></div>
+                <div><small>Hoạt động</small><b>{n_acts}</b></div>
+                <div><small>Ngân sách</small><b>{budget:,.0f} đ</b></div>
+            </div></div>
+            <div class="tbar"><div style="width:{min(pct, 100):.0f}%;background:{bar_color}"></div></div>
+            <div class="tbar-label">{cost_label}</div>
         </div>
     </div>
     """
 
 
 def page_trips(data):
-    st.markdown(TRIPS_CSS, unsafe_allow_html=True)
     trips = data["trips"]
 
     # ==================== HERO ====================
-    st.markdown("""
-    <div class="hero">
-        <p>QUẢN LÝ HÀNH TRÌNH</p>
-        <h1>📋 Chuyến đi của tôi</h1>
-        <p>Tạo mới, chỉnh sửa và theo dõi tất cả chuyến đi của bạn tại một nơi.</p>
-    </div>
-    """, unsafe_allow_html=True)
+    hero("nui", "Chuyến đi của tôi",
+         "Tạo mới, chỉnh sửa và theo dõi mọi hành trình tại một nơi.")
 
     # ==================== STATS ====================
     upcoming = sum(1 for t in trips if trip_status(t) == "Sắp tới")
@@ -2200,23 +2704,15 @@ def page_trips(data):
     total_budget = sum(t.get("budget", 0) for t in trips)
 
     stats = [
-        ("✈️ Tổng chuyến đi", len(trips)),
-        ("🗓️ Chuyến sắp tới", upcoming),
-        ("👥 Tổng thành viên", total_members),
-        ("💰 Tổng ngân sách", f"{total_budget:,.0f} đ"),
+        ("Chuyến đi", len(trips)),
+        ("Sắp tới", upcoming),
+        ("Thành viên", total_members),
+        ("Tổng ngân sách", f"{total_budget:,.0f} đ"),
     ]
-    for col, (label, value) in zip(st.columns(4), stats):
-        with col:
-            st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-title">{label}</div>
-                <div class="stat-number">{value}</div>
-            </div>
-            """, unsafe_allow_html=True)
+    stats_strip(stats)
 
     # ==================== CREATE ====================
-    st.markdown('<div class="section-title">➕ Tạo chuyến đi mới</div>',
-                unsafe_allow_html=True)
+    section_title("Tạo chuyến đi mới")
     with st.expander("Nhập thông tin chuyến đi", expanded=not trips):
         with st.form("create_trip"):
             c1, c2 = st.columns(2)
@@ -2252,8 +2748,7 @@ def page_trips(data):
                     st.rerun()
 
     # ==================== LIST ====================
-    st.markdown('<div class="section-title">🗺️ Danh sách chuyến đi đã lưu</div>',
-                unsafe_allow_html=True)
+    section_title("Chuyến đi đã lưu")
 
     if not trips:
         st.info("Chưa có chuyến đi nào. Hãy tạo chuyến đi đầu tiên!")
@@ -2271,24 +2766,25 @@ def page_trips(data):
         )
 
     shown = [
-        (i, t) for i, t in enumerate(trips)
+        t for t in trips
         if (status_filter == "Tất cả" or trip_status(t) == status_filter)
         and keyword in f"{t['name']} {t['destination']}".lower()
     ]
-    shown.sort(key=lambda p: p[1]["start_date"])
+    shown.sort(key=lambda t: t["start_date"])
 
     if not shown:
         st.info("Không có chuyến đi nào khớp bộ lọc.")
 
     for row in range(0, len(shown), 2):
         cols = st.columns(2)
-        for col, (i, trip) in zip(cols, shown[row:row + 2]):
+        for col, trip in zip(cols, shown[row:row + 2]):
             with col:
-                st.markdown(trip_card_html(trip, i), unsafe_allow_html=True)
+                show_html(trip_card_html(trip))
                 b1, b2, b3 = st.columns(3)
                 with b1:
                     st.button("📅 Lịch trình", key=f"sched_{trip['id']}",
-                              use_container_width=True, on_click=go_to_schedule)
+                              use_container_width=True,
+                              on_click=go_to_schedule, args=(trip["id"],))
                 with b2:
                     if st.button("✏️ Sửa", key=f"edit_{trip['id']}",
                                  use_container_width=True):
@@ -2308,10 +2804,7 @@ def page_trips(data):
         trip = next((t for t in data["trips"]
                      if t["id"] == st.session_state.edit_trip_id), None)
         if trip:
-            st.markdown(
-                f'<div class="section-title">✏️ Sửa chuyến đi: '
-                f'{html.escape(trip["name"])}</div>',
-                unsafe_allow_html=True)
+            section_title(f'Sửa chuyến đi: {html.escape(trip["name"])}')
             with st.container(border=True):
                 with st.form("edit_trip"):
                     c1, c2 = st.columns(2)
@@ -2358,529 +2851,1606 @@ def page_trips(data):
 
 # ==================== PAGE 4: SCHEDULE ====================
 
-SCHEDULE_CSS = """
-<style>
-.stApp {
-    background-color: #f3f7fd;
-}
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 2rem;
-}
+# ==================== VỊ TRÍ VÀ DI CHUYỂN ====================
+# Vị trí và địa chỉ, theo khóa "tên|tỉnh":
+#   p: [vĩ độ, kinh độ], a: địa chỉ, k: 1 nếu vị trí chỉ là khu vực hoặc ước chừng,
+#   e: các quán gợi ý cho món ăn (n: tên quán, a: địa chỉ, p: tọa độ), r: vùng đặc sản
+POSITION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vi_tri.json")
 
-.schedule-hero {
-    background: linear-gradient(120deg, #0756a8, #1688e8);
-    padding: 30px;
-    border-radius: 20px;
-    color: white;
-    margin-bottom: 25px;
-    box-shadow: 0 8px 25px rgba(0, 80, 160, 0.15);
-}
-.schedule-hero h1 {
-    color: white;
-    font-size: 32px;
-    font-weight: 800;
-    margin-bottom: 8px;
-}
-.schedule-hero p {
-    color: #e5f2ff;
-    font-size: 15px;
-}
-
-.schedule-section {
-    color: #123b66;
-    font-size: 22px;
-    font-weight: 750;
-    margin-top: 25px;
-    margin-bottom: 15px;
-}
-
-.schedule-stat {
-    background: white;
-    padding: 20px;
-    border-radius: 16px;
-    border: 1px solid #e1eaf5;
-    box-shadow: 0 3px 12px rgba(0, 50, 100, 0.05);
-    min-height: 105px;
-}
-.schedule-stat-label {
-    color: #64748b;
-    font-size: 14px;
-}
-.schedule-stat-number {
-    color: #0756a8;
-    font-size: 27px;
-    font-weight: 800;
-    margin-top: 8px;
-}
-
-.activity-card {
-    background: white;
-    border: 1px solid #e1eaf5;
-    border-left: 5px solid #1688e8;
-    border-radius: 14px;
-    padding: 16px 20px;
-    margin: 8px 0;
-    box-shadow: 0 3px 12px rgba(0, 50, 100, 0.05);
-}
-.activity-name {
-    color: #123b66;
-    font-size: 17px;
-    font-weight: 750;
-    margin-bottom: 8px;
-}
-.activity-info {
-    color: #64748b;
-    font-size: 14px;
-    margin: 5px 0;
-}
-.activity-note {
-    color: #0756a8;
-    background: #eef6ff;
-    padding: 9px 12px;
-    border-radius: 8px;
-    margin-top: 10px;
-    font-size: 13px;
-}
-
-[data-testid="stWidgetLabel"],
-[data-testid="stWidgetLabel"] p,
-[data-testid="stWidgetLabel"] label,
-.stTextInput label,
-.stSelectbox label,
-.stTextArea label,
-.stTimeInput label {
-    color: #123b66 !important;
-    font-weight: 600;
-}
-
-div.stButton > button {
-    border-radius: 10px;
-    font-weight: 600;
-}
-
-/* ===== SỬA MÀU CHỮ LỊCH TRÌNH CHI TIẾT ===== */
-
-/* Thanh tiêu đề Ngày 1, Ngày 2, Ngày 3 */
-.stApp [data-testid="stExpander"] details > summary {
-    background-color: #ffffff !important;
-    color: #123b66 !important;
-    border: 1px solid #d6e3f2 !important;
-}
-
-.stApp [data-testid="stExpander"] details > summary p,
-.stApp [data-testid="stExpander"] details > summary span {
-    color: #123b66 !important;
-    font-weight: 600 !important;
-}
-
-/* Phần nội dung bên trong expander */
-.stApp [data-testid="stExpander"] details > div {
-    background-color: #ffffff !important;
-    color: #344054 !important;
-}
-
-/* Khung thông báo chưa có hoạt động */
-.stApp [data-testid="stAlert"] {
-    background-color: #eaf3ff !important;
-    border: 1px solid #c7dcf5 !important;
-}
-
-/* Chữ bên trong thông báo */
-
-/* ===== LÀM NỔI CHỮ CẢNH BÁO VƯỢT NGÂN SÁCH ===== */
-
-.stApp [data-testid="stAlert"] {
-    background-color: #4b2424 !important;
-    border: 1px solid #a94b4b !important;
-}
-
-.stApp [data-testid="stAlert"] [data-testid="stMarkdownContainer"],
-.stApp [data-testid="stAlert"] [data-testid="stMarkdownContainer"] p,
-.stApp [data-testid="stAlert"] [data-testid="stMarkdownContainer"] span {
-    color: #ffffff !important;
-    font-weight: 700 !important;
-    opacity: 1 !important;
-}
+# Đảo và vịnh phải đi tàu hoặc máy bay mới tới: (vĩ độ, kinh độ, bán kính km)
+ISLANDS = [
+    (10.22, 103.97, 36),   # Phú Quốc
+    (8.70, 106.61, 20),    # Côn Đảo
+    (15.38, 109.12, 10),   # Lý Sơn
+    (20.98, 107.77, 12),   # Cô Tô
+    (20.90, 107.50, 12),   # Quan Lạn
+    (20.77, 107.02, 13),   # Cát Bà
+    (20.87, 107.09, 6),    # Vịnh Hạ Long
+    (10.52, 108.94, 10),   # Phú Quý
+    (9.69, 104.36, 12),    # Nam Du
+    (9.80, 104.64, 6),     # Hòn Sơn
+    (15.95, 108.51, 6),    # Cù Lao Chàm
+    (17.16, 107.34, 5),    # Cồn Cỏ
+    (12.22, 109.25, 4),    # Hòn Tre
+]
 
 
+@st.cache_data
+def _read_positions(modified):
+    try:
+        with open(POSITION_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    places = {}
+    for key, info in raw.items():
+        places[_norm(key)] = info
+        places.setdefault(_norm(key.split("|")[0]), info)
+    return places
 
-/* ===== SỬA MÀU CHỮ PHẦN QUẢN LÝ CHI PHÍ ===== */
 
-/* Chữ số thành viên và nội dung */
-.stApp [data-testid="stMarkdownContainer"] p {
-    color: #344054 !important;
+def place_info(name, location=""):
+    """Vị trí, địa chỉ và quán gợi ý của một địa điểm; {} nếu chưa có."""
+    modified = os.path.getmtime(POSITION_FILE) if os.path.exists(POSITION_FILE) else 0
+    places = _read_positions(modified)
+    for key in (f"{name}|{location}", name):
+        if _norm(key) in places:
+            return places[_norm(key)]
+    return {}
+
+
+def activity_position(activity):
+    """Trả về (vĩ độ, kinh độ) của hoạt động, hoặc None nếu chưa biết."""
+    if activity.get("lat") is not None and activity.get("lon") is not None:
+        return activity["lat"], activity["lon"]
+    name = str(activity.get("name", ""))
+    location = str(activity.get("location", ""))
+    for info in (place_info(name, location), place_info(location), place_info(location.split(",")[0])):
+        if "p" in info:
+            return tuple(info["p"])
+    return None
+
+
+def activity_address(activity):
+    """Địa chỉ cụ thể của hoạt động (kèm tên quán nếu đã chọn), hoặc chuỗi rỗng."""
+    if activity.get("address"):
+        venue = activity.get("venue")
+        return f"{venue}, {activity['address']}" if venue else activity["address"]
+    if activity.get("lat") is not None:
+        return ""
+    info = place_info(str(activity.get("name", "")), str(activity.get("location", "")))
+    if not info.get("a"):
+        return ""
+    return f"{info['a']} (vị trí ước chừng)" if info.get("k") else info["a"]
+
+
+def maps_search(*parts):
+    """Link mở một nơi trên Google Maps."""
+    query = ", ".join([p for p in parts if p] + ["Việt Nam"])
+    return "https://www.google.com/maps/search/?" + urlencode({"api": 1, "query": query})
+
+
+def _map_link(text, *parts):
+    link = html.escape(maps_search(*parts), quote=True)
+    return f'<a href="{link}" target="_blank">{html.escape(text)}</a>'
+
+
+def address_line(place, province, category):
+    """Dòng địa chỉ trên thẻ địa điểm, bấm vào sẽ mở Google Maps."""
+    info = place_info(place, province)
+    if info.get("e"):
+        shop = info["e"][0]
+        more = f" và {len(info['e']) - 1} quán khác" if len(info["e"]) > 1 else ""
+        link = _map_link(f"{shop['n']}, {shop['a']}", shop["n"], shop["a"]) + more
+    elif info.get("a"):
+        prefix = "Khu vực " if info.get("k") else ""
+        link = _map_link(prefix + info["a"], place, province if info.get("k") else info["a"])
+    elif info.get("r"):
+        link = "Đặc sản vùng " + _map_link(info["r"], place, info["r"])
+    else:
+        what = "Tìm quán" if category == "food" else "Tìm vị trí"
+        link = _map_link(f"{what} trên Google Maps", place, province)
+    return f'<div class="paddr">📍 {link}</div>'
+
+
+def address_box(place, province, category):
+    """Khung địa chỉ trong hộp thoại thêm địa điểm."""
+    info = place_info(place, province)
+    source = "Dữ liệu bản đồ mở, có thể đã cũ. Nên xem lại trên Google Maps trước khi đi."
+    if info.get("e"):
+        title = "Quán gợi ý"
+        lines = [f"<b>{html.escape(shop['n'])}</b><br>{html.escape(shop['a'])} "
+                 + _map_link("Xem bản đồ", shop["n"], shop["a"]) for shop in info["e"]]
+    elif info.get("a"):
+        title = "Khu vực" if info.get("k") else "Địa chỉ"
+        lines = [html.escape(info["a"]) + " "
+                 + _map_link("Xem bản đồ", place, province if info.get("k") else info["a"])]
+        if info.get("k"):
+            source = "Chỉ biết khu vực, vị trí trên bản đồ là ước chừng."
+    else:
+        title = "Vùng đặc sản" if info.get("r") else "Địa chỉ"
+        lines = [html.escape(info.get("r") or f"Chưa có địa chỉ cụ thể ở {province}.") + " "
+                 + _map_link("Tìm trên Google Maps", place, info.get("r") or province)]
+        source = "Bấm vào link để tìm nơi bán gần bạn nhất." if category == "food" else ""
+    body = "".join(f'<div class="v">{line}</div>' for line in lines)
+    return (f'<div class="addr-tip"><div class="l">{title}</div>{body}'
+            f'<div class="n">{source}</div></div>')
+
+
+def shop_text(shop):
+    return f"{shop['n']}, {shop['a']}" if shop else "Chưa chọn quán"
+
+
+def set_shop(activity, shop):
+    """Ghi quán đã chọn vào hoạt động."""
+    activity["venue"], activity["address"] = shop["n"], shop["a"]
+    activity["lat"], activity["lon"] = shop["p"]
+    activity.pop("approx", None)
+    if shop.get("k"):
+        activity["approx"] = True  # tọa độ chỉ là khu vực, chỉ đường thì dùng tên và địa chỉ
+
+
+def parse_position(text):
+    """Đọc "21.0287, 105.8523" hoặc link Google Maps có sẵn tọa độ."""
+    number = r"(-?\d{1,3}\.\d+)"
+    for pattern in (rf"!3d{number}!4d{number}", rf"@{number},{number}",
+                    rf"[?&](?:q|query|ll)={number},{number}", rf"^\s*\(?{number}\s*,\s*{number}\)?\s*$"):
+        found = re.search(pattern, text.replace("%2C", ","))
+        if found:
+            lat, lon = float(found.group(1)), float(found.group(2))
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                return lat, lon
+    return None
+
+
+def distance_km(a, b):
+    """Khoảng cách theo đường chim bay."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
+    h = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(h))
+
+
+def _island(point):
+    return next((i for i, (lat, lon, radius) in enumerate(ISLANDS)
+                 if distance_km(point, (lat, lon)) <= radius), None)
+
+
+def estimate_travel(a, b):
+    """Trả về (km đường bộ, số phút, cách đi); số phút là None khi không ước lượng được."""
+    km = distance_km(a, b) * 1.35  # đường bộ thường dài hơn đường chim bay khoảng 35%
+    if _island(a) != _island(b):
+        return km, None, "sea"
+    if km > 500:
+        return km, None, "air"
+    speed = 20 if km < 5 else 30 if km < 30 else 45
+    return km, max(5, int(round(km / speed * 60 / 5)) * 5), "road"
+
+
+def duration_text(minutes):
+    hours, rest = divmod(minutes, 60)
+    return " ".join(([f"{hours} giờ"] if hours else []) + ([f"{rest} phút"] if rest or not hours else []))
+
+
+def km_text(km):
+    return "dưới 1 km" if km < 1 else f"{km:.0f} km"
+
+
+def _maps_place(activity):
+    if activity.get("approx") and activity.get("venue"):
+        return f"{activity['venue']}, {activity.get('address', '')}, Việt Nam"
+    if activity.get("lat") is not None and activity.get("lon") is not None:
+        return f"{activity['lat']},{activity['lon']}"
+    parts = [str(activity.get("name", "")), str(activity.get("location", "")), "Việt Nam"]
+    return ", ".join(p for p in parts if p)
+
+
+def maps_directions(activities):
+    """Link chỉ đường Google Maps đi qua lần lượt các hoạt động."""
+    places = [_maps_place(a) for a in activities]
+    query = {"api": 1, "origin": places[0], "destination": places[-1]}
+    if places[1:-1]:
+        query["waypoints"] = "|".join(places[1:-1][:9])
+    return "https://www.google.com/maps/dir/?" + urlencode(query)
+
+
+def free_minutes(before, after):
+    """Số phút trống giữa hai hoạt động, None nếu thiếu giờ."""
+    try:
+        return time_to_min(_pdf_start(after)) - time_to_min(before.get("end_time") or _pdf_start(before))
+    except ValueError:
+        return None
+
+
+def travel_html(before, after):
+    """Dòng quãng đường nằm giữa hai hoạt động liền nhau."""
+    a, b = activity_position(before), activity_position(after)
+    if not a or not b:
+        return ""
+    km, minutes, way = estimate_travel(a, b)
+    late = ""
+    if way == "sea":
+        text = "Phải đi tàu hoặc máy bay, nhớ xem giờ chạy"
+    elif way == "air":
+        text = f"Khoảng {km_text(km)}, nên đi máy bay"
+    elif distance_km(a, b) < .3:
+        text = "Gần nhau, đi bộ được"
+    else:
+        text = f"Khoảng {km_text(km)}, đi xe chừng {duration_text(minutes)}"
+        free = free_minutes(before, after)
+        if free is not None and free < minutes:
+            late = (f'<div class="late">Có thể không kịp: chỉ trống '
+                    f'{duration_text(max(free, 0))} giữa hai hoạt động.</div>')
+    link = html.escape(maps_directions([before, after]), quote=True)
+    return (f'<div class="leg"><span>{text}</span> '
+            f'<a href="{link}" target="_blank">Xem đường đi</a>{late}</div>')
+
+
+DAY_COLORS = [[200, 64, 42], [31, 111, 107], [52, 80, 122], [138, 91, 0], [122, 59, 105], [63, 122, 52]]
+
+
+def show_trip_map(trip, days, key):
+    """Bản đồ các điểm đến, chọn xem từng ngày hoặc cả chuyến."""
+    points = []
+    for number, day in enumerate(days):
+        for order, activity in enumerate(sorted(trip["schedule"][day], key=_pdf_minutes), start=1):
+            place = activity_position(activity)
+            if place:
+                points.append({
+                    "day": day, "lat": place[0], "lon": place[1], "order": str(order),
+                    "name": html.escape(str(activity.get("name", ""))),
+                    "when": html.escape(f"Ngày {number + 1}, {_pdf_start(activity)}"),
+                    "address": html.escape(activity_address(activity)),
+                    "color": DAY_COLORS[number % len(DAY_COLORS)],
+                })
+    if not points:
+        st.info("Chưa có hoạt động nào có vị trí để hiện lên bản đồ.")
+        return
+
+    mapped = [day for day in days if any(p["day"] == day for p in points)]
+    choice = st.selectbox(
+        "🗺️ Xem bản đồ", mapped + ([""] if len(mapped) > 1 else []),
+        format_func=lambda d: (f"Ngày {days.index(d) + 1}, {datetime.strptime(d, '%Y-%m-%d'):%d/%m/%Y}"
+                               if d else "Cả chuyến đi"),
+        key=f"map_day_{key}")
+    shown = [p for p in points if not choice or p["day"] == choice]
+
+    # Các chặng nối theo thứ tự trong ngày
+    lines = [{"path": [[p["lon"], p["lat"]] for p in shown if p["day"] == day],
+              "color": next(p["color"] for p in shown if p["day"] == day)}
+             for day in mapped if sum(p["day"] == day for p in shown) > 1]
+
+    lats, lons = [p["lat"] for p in shown], [p["lon"] for p in shown]
+    # Độ rộng vùng cần thấy, tính theo độ; chiều cao bản đồ ngắn hơn chiều ngang
+    span = max(max(lons) - min(lons), (max(lats) - min(lats)) * 2, .01)
+    view = pdk.ViewState(latitude=(max(lats) + min(lats)) / 2, longitude=(max(lons) + min(lons)) / 2,
+                         zoom=max(4, min(14, math.log2(360 / span) + .3)))
+    st.pydeck_chart(pdk.Deck(
+        initial_view_state=view,
+        layers=[
+            pdk.Layer("PathLayer", lines, get_path="path", get_color="color",
+                      width_min_pixels=3, width_max_pixels=3),
+            pdk.Layer("ScatterplotLayer", shown, get_position="[lon, lat]", get_fill_color="color",
+                      get_line_color=[255, 255, 255], stroked=True, line_width_min_pixels=2,
+                      radius_min_pixels=13, radius_max_pixels=13, pickable=True),
+            pdk.Layer("TextLayer", shown, get_position="[lon, lat]", get_text="order",
+                      get_size=14, get_color=[255, 255, 255]),
+        ],
+        tooltip={"html": "<b>{name}</b><br/>{when}<br/>{address}"},
+    ))
+    st.caption("Số trên bản đồ là thứ tự trong ngày. Vị trí và đường nối chỉ là ước chừng, "
+               "khi đi hãy bấm \"Xem đường đi\" để dùng Google Maps. Dữ liệu vị trí: Overture Maps Foundation, "
+               "© những người đóng góp OpenStreetMap, Wikipedia.")
+
+
+
+# ==================== THỜI TIẾT ====================
+# Dữ liệu Open-Meteo: miễn phí, không cần khóa, dùng cho mục đích phi thương mại.
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+FORECAST_DAYS = 16   # dự báo có tối đa 16 ngày, tính cả hôm nay
+USUAL_YEARS = 5      # ngày xa hơn thì xem thời tiết các năm trước
+
+# Nơi dùng để xem thời tiết: tên -> (vĩ độ, kinh độ)
+WEATHER_TOWNS = {
+    "HCM": (10.78, 106.70), "TPHCM": (10.78, 106.70), "Hà Nội": (21.03, 105.85), "Hải Phòng": (20.86, 106.68),
+    "Hải Dương": (20.94, 106.33), "Cát Bà": (20.73, 107.05), "Đồ Sơn": (20.71, 106.79),
+    "Tuyên Quang": (21.82, 105.21), "Hà Giang": (22.82, 104.98), "Đồng Văn": (23.28, 105.36),
+    "Mèo Vạc": (23.16, 105.41), "Quản Bạ": (23.07, 104.99), "Hoàng Su Phì": (22.74, 104.68),
+    "Na Hang": (22.35, 105.38), "Lào Cai": (22.48, 103.97), "Sapa": (22.34, 103.84), "Sa Pa": (22.34, 103.84),
+    "Yên Bái": (21.71, 104.87), "Mù Cang Chải": (21.85, 104.09), "Bắc Hà": (22.54, 104.29),
+    "Y Tý": (22.65, 103.63), "Nghĩa Lộ": (21.60, 104.51), "Tú Lệ": (21.79, 104.30),
+    "Thái Nguyên": (21.59, 105.85), "Bắc Kạn": (22.15, 105.83), "Ba Bể": (22.41, 105.62),
+    "Phú Thọ": (21.32, 105.40), "Việt Trì": (21.32, 105.40), "Vĩnh Phúc": (21.31, 105.60),
+    "Vĩnh Yên": (21.31, 105.60), "Tam Đảo": (21.455, 105.64), "Hòa Bình": (20.82, 105.34),
+    "Mai Châu": (20.66, 105.08), "Kim Bôi": (20.67, 105.53), "Bắc Ninh": (21.19, 106.07),
+    "Bắc Giang": (21.27, 106.19), "Lục Ngạn": (21.38, 106.57), "Quảng Ninh": (20.95, 107.08),
+    "Hạ Long": (20.95, 107.08), "Vân Đồn": (21.07, 107.42), "Cô Tô": (20.97, 107.76),
+    "Móng Cái": (21.53, 107.97), "Yên Tử": (21.12, 106.74), "Cẩm Phả": (21.01, 107.29),
+    "Bình Liêu": (21.53, 107.40), "Quan Lạn": (20.88, 107.49), "Ninh Bình": (20.25, 105.97),
+    "Tràng An": (20.25, 105.92), "Tam Cốc": (20.22, 105.94), "Cúc Phương": (20.25, 105.71),
+    "Tam Chúc": (20.55, 105.81), "Hà Nam": (20.54, 105.91), "Phủ Lý": (20.54, 105.91),
+    "Nam Định": (20.43, 106.17), "Hưng Yên": (20.65, 106.05), "Thái Bình": (20.45, 106.34),
+    "Cao Bằng": (22.67, 106.26), "Bản Giốc": (22.85, 106.72), "Pác Bó": (22.98, 106.05),
+    "Lạng Sơn": (21.85, 106.76), "Mẫu Sơn": (21.85, 106.92), "Bắc Sơn": (21.90, 106.32),
+    "Điện Biên": (21.39, 103.02), "Lai Châu": (22.39, 103.46), "Sìn Hồ": (22.36, 103.25),
+    "Phong Thổ": (22.53, 103.35), "Sơn La": (21.33, 103.91), "Mộc Châu": (20.85, 104.64),
+    "Tà Xùa": (21.30, 104.45), "Quỳnh Nhai": (21.70, 103.65), "Thanh Hóa": (19.81, 105.78),
+    "Sầm Sơn": (19.74, 105.90), "Pù Luông": (20.46, 105.17), "Nghệ An": (18.68, 105.68),
+    "Vinh": (18.68, 105.68), "Cửa Lò": (18.81, 105.72), "Con Cuông": (19.05, 104.88),
+    "Kỳ Sơn": (19.40, 104.15), "Hà Tĩnh": (18.34, 105.90), "Thiên Cầm": (18.27, 106.10),
+    "Quảng Trị": (16.75, 107.19), "Đông Hà": (16.82, 107.10), "Khe Sanh": (16.62, 106.73),
+    "Quảng Bình": (17.47, 106.60), "Đồng Hới": (17.47, 106.60), "Phong Nha": (17.61, 106.31),
+    "Cồn Cỏ": (17.16, 107.34), "Huế": (16.46, 107.59), "Lăng Cô": (16.23, 108.08), "Bạch Mã": (16.20, 107.86),
+    "A Lưới": (16.28, 107.23), "Đà Nẵng": (16.06, 108.21), "Bà Nà": (15.997, 107.988),
+    "Hội An": (15.88, 108.33), "Mỹ Sơn": (15.79, 108.11), "Cù Lao Chàm": (15.95, 108.51),
+    "Quảng Nam": (15.57, 108.48), "Tam Kỳ": (15.57, 108.48), "Quảng Ngãi": (15.12, 108.80),
+    "Lý Sơn": (15.38, 109.12), "Sa Huỳnh": (14.67, 109.07), "Kon Tum": (14.35, 108.00),
+    "Măng Đen": (14.60, 108.28), "Gia Lai": (13.98, 108.00), "Pleiku": (13.98, 108.00),
+    "Bình Định": (13.78, 109.22), "Quy Nhơn": (13.78, 109.22), "Khánh Hòa": (12.24, 109.19),
+    "Nha Trang": (12.24, 109.19), "Cam Ranh": (11.91, 109.14), "Ninh Thuận": (11.57, 108.99),
+    "Phan Rang": (11.57, 108.99), "Vĩnh Hy": (11.72, 109.20), "Lâm Đồng": (11.94, 108.44),
+    "Đà Lạt": (11.94, 108.44), "Bảo Lộc": (11.55, 107.81), "Bình Thuận": (10.93, 108.10),
+    "Phan Thiết": (10.93, 108.10), "Mũi Né": (10.95, 108.28), "La Gi": (10.66, 107.77),
+    "Phú Quý": (10.52, 108.94), "Đắk Nông": (12.00, 107.69), "Gia Nghĩa": (12.00, 107.69),
+    "Tà Đùng": (11.88, 107.93), "Đắk Lắk": (12.67, 108.04), "Buôn Ma Thuột": (12.67, 108.04),
+    "Hồ Lắk": (12.42, 108.18), "Buôn Đôn": (12.89, 107.79), "Phú Yên": (13.09, 109.30),
+    "Tuy Hòa": (13.09, 109.30), "Sông Cầu": (13.46, 109.22), "Sài Gòn": (10.78, 106.70),
+    "Hồ Chí Minh": (10.78, 106.70), "Bình Dương": (10.98, 106.65), "Bà Rịa": (10.50, 107.17),
+    "Vũng Tàu": (10.35, 107.08), "Hồ Tràm": (10.47, 107.39), "Côn Đảo": (8.69, 106.61),
+    "Cần Giờ": (10.41, 106.95), "Củ Chi": (10.97, 106.49), "Cần Thơ": (10.03, 105.78),
+    "Sóc Trăng": (9.60, 105.97), "Hậu Giang": (9.78, 105.47), "Vị Thanh": (9.78, 105.47),
+    "Đồng Nai": (10.95, 106.82), "Biên Hòa": (10.95, 106.82), "Bình Phước": (11.53, 106.89),
+    "Đồng Xoài": (11.53, 106.89), "Bù Gia Mập": (12.19, 107.20), "Cát Tiên": (11.42, 107.43),
+    "Long Khánh": (10.93, 107.24), "Tây Ninh": (11.31, 106.10), "Núi Bà Đen": (11.38, 106.17),
+    "Long An": (10.54, 106.41), "Tân An": (10.54, 106.41), "Mộc Hóa": (10.78, 105.94),
+    "Vĩnh Long": (10.25, 105.97), "Bến Tre": (10.24, 106.38), "Trà Vinh": (9.94, 106.34),
+    "Đồng Tháp": (10.36, 106.36), "Mỹ Tho": (10.36, 106.36), "Tiền Giang": (10.36, 106.36),
+    "Cao Lãnh": (10.46, 105.63), "Sa Đéc": (10.29, 105.76), "Cái Bè": (10.34, 106.03),
+    "Gò Công": (10.36, 106.67), "Tràm Chim": (10.68, 105.56), "An Giang": (10.37, 105.44),
+    "Long Xuyên": (10.37, 105.44), "Châu Đốc": (10.70, 105.12), "Tịnh Biên": (10.60, 104.95),
+    "Kiên Giang": (10.01, 105.08), "Rạch Giá": (10.01, 105.08), "Hà Tiên": (10.38, 104.49),
+    "Phú Quốc": (10.22, 103.96), "Nam Du": (9.69, 104.36), "Cà Mau": (9.18, 105.15),
+    "Đất Mũi": (8.61, 104.73), "U Minh": (9.41, 104.97), "Năm Căn": (8.76, 104.99),
+    "Bạc Liêu": (9.29, 105.72),
 }
 
-/* Nhãn ngân sách */
-.stApp [data-testid="stMetricLabel"],
-.stApp [data-testid="stMetricLabel"] p {
-    color: #344054 !important;
-}
-
-/* Số tiền ngân sách */
-.stApp [data-testid="stMetricValue"],
-.stApp [data-testid="stMetricValue"] div {
-    color: #123b66 !important;
-}
-
-/* Tiêu đề chi tiết chi phí và ngân sách */
-.stApp h3 {
-    color: #0756a8 !important;
-}
-
-/* Các dòng chi tiết khoản chi */
-.stApp [data-testid="stMarkdownContainer"] strong {
-    color: #123b66 !important;
-}
-
-/* Chữ chú thích phần ngân sách */
-.stApp [data-testid="stCaptionContainer"],
-.stApp [data-testid="stCaptionContainer"] p {
-    color: #475569 !important;
-}
-
-/* ===== LÀM NỔI BẬT NÚT XÓA HOẠT ĐỘNG ===== */
-
-/* Nút Xóa ở cột cuối của từng hoạt động */
-.stApp [data-testid="stHorizontalBlock"]
-[data-testid="column"]:last-child
-div.stButton > button {
-    background-color: #D64050 !important;
-    color: #FFFFFF !important;
-    border: 1px solid #D64050 !important;
-    font-weight: 800 !important;
-}
-
-/* Chữ và biểu tượng bên trong nút */
-.stApp [data-testid="stHorizontalBlock"]
-[data-testid="column"]:last-child
-div.stButton > button * {
-    color: #FFFFFF !important;
-    -webkit-text-fill-color: #FFFFFF !important;
-    opacity: 1 !important;
-}
-
-/* Khi di chuột vào nút */
-.stApp [data-testid="stHorizontalBlock"]
-[data-testid="column"]:last-child
-div.stButton > button:hover {
-    background-color: #B42335 !important;
-    border-color: #B42335 !important;
+# Mã thời tiết WMO -> (biểu tượng, mô tả)
+WEATHER_CODES = {
+    0: ("☀️", "Trời quang"), 1: ("🌤️", "Ít mây"), 2: ("⛅", "Có mây"), 3: ("☁️", "Nhiều mây"),
+    45: ("🌫️", "Sương mù"), 48: ("🌫️", "Sương mù"),
+    51: ("🌦️", "Mưa phùn nhẹ"), 53: ("🌦️", "Mưa phùn"), 55: ("🌧️", "Mưa phùn dày"),
+    56: ("🌧️", "Mưa phùn lạnh"), 57: ("🌧️", "Mưa phùn lạnh"),
+    61: ("🌦️", "Mưa nhỏ"), 63: ("🌧️", "Mưa vừa"), 65: ("🌧️", "Mưa to"),
+    66: ("🌧️", "Mưa băng giá"), 67: ("🌧️", "Mưa băng giá"),
+    71: ("🌨️", "Tuyết nhẹ"), 73: ("🌨️", "Có tuyết"), 75: ("🌨️", "Tuyết dày"), 77: ("🌨️", "Có tuyết"),
+    80: ("🌦️", "Mưa rào nhẹ"), 81: ("🌧️", "Mưa rào"), 82: ("🌧️", "Mưa rào rất to"),
+    85: ("🌨️", "Mưa tuyết"), 86: ("🌨️", "Mưa tuyết"),
+    95: ("⛈️", "Có dông"), 96: ("⛈️", "Dông, có thể mưa đá"),
+    97: ("⛈️", "Dông mạnh"), 99: ("⛈️", "Dông mạnh, mưa đá"),
 }
 
 
-</style>
-"""
+def _daily(url, point, fields, **dates):
+    """Gọi Open-Meteo, trả về danh sách mỗi ngày một dict."""
+    reply = requests.get(url, timeout=8, params={
+        "latitude": point[0], "longitude": point[1], "daily": ",".join(fields),
+        "timezone": "Asia/Bangkok", **dates})
+    reply.raise_for_status()
+    daily = reply.json()["daily"]
+    return [dict(zip(daily, values)) for values in zip(*daily.values())]
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def get_forecast(point, today):
+    """Dự báo từ hôm nay: {ngày: số liệu}. Lưu lại 3 giờ để không hỏi mạng liên tục."""
+    fields = ("weather_code", "temperature_2m_max", "temperature_2m_min",
+              "precipitation_probability_max", "precipitation_sum", "wind_speed_10m_max")
+    rows = _daily(FORECAST_URL, point, fields, forecast_days=FORECAST_DAYS)
+    return {row["time"]: row for row in rows
+            if None not in (row["weather_code"], row["temperature_2m_max"], row["temperature_2m_min"])}
+
+
+def _same_day(day, year):
+    try:
+        return day.replace(year=year)
+    except ValueError:  # 29/2 của năm không nhuận
+        return day.replace(year=year, day=28)
+
+
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
+def get_usual_weather(point, first, last, this_year):
+    """Thời tiết các năm trước vào cùng dịp: {"tháng-ngày": số liệu trung bình}.
+
+    Mỗi ngày tính trên khoảng 3 ngày trước đến 3 ngày sau của từng năm.
+    """
+    first, last = date.fromisoformat(first), date.fromisoformat(last)
+    span = last - first
+    # Kho dữ liệu cũ chậm vài ngày, nên chỉ lấy những năm đã có đủ
+    ready = date.today() - timedelta(days=10)
+    starts = [_same_day(first, year) for year in range(this_year, this_year - USUAL_YEARS - 3, -1)]
+    starts = [d for d in starts if d + span + timedelta(days=3) <= ready][:USUAL_YEARS]
+
+    def load(start):
+        return _daily(ARCHIVE_URL, point,
+                      ("temperature_2m_max", "temperature_2m_min", "precipitation_sum"),
+                      start_date=str(start - timedelta(days=3)),
+                      end_date=str(start + span + timedelta(days=3)))
+
+    with ThreadPoolExecutor(max_workers=USUAL_YEARS) as pool:
+        years = list(pool.map(load, starts))
+
+    usual = {}
+    for offset in range(span.days + 1):
+        rows = [row for year in years for row in year[offset:offset + 7] if None not in row.values()]
+        if rows:
+            usual[str(first + timedelta(days=offset))] = {
+                "temperature_2m_max": sum(row["temperature_2m_max"] for row in rows) / len(rows),
+                "temperature_2m_min": sum(row["temperature_2m_min"] for row in rows) / len(rows),
+                "rainy": sum(row["precipitation_sum"] >= 1 for row in rows) / len(rows),
+            }
+    return usual
+
+
+def find_town(text):
+    """Tìm nơi xem thời tiết từ tên điểm đến người dùng gõ: (tên, tọa độ) hoặc None."""
+    # Khớp cả dấu trước ("vịnh Hạ Long" không phải Vinh), rồi mới tới cách gõ không dấu
+    for simplify in (str.lower, _norm):
+        words = " ".join(re.findall(r"\w+", simplify(unicodedata.normalize("NFC", str(text)))))
+        found = []
+        for name, point in WEATHER_TOWNS.items():
+            spot = f" {words} ".find(f" {simplify(name)} ")
+            if spot >= 0:
+                found.append((spot, -len(name), name, point))
+        if found:
+            return min(found)[2:]
+    for part in [str(text), *re.split(r"[,;/]| - ", str(text))]:
+        info = place_info(part.strip())
+        if "p" in info:
+            return part.strip(), tuple(info["p"])
+    return None
+
+
+def nearest_town(point):
+    # Trùng tọa độ thì lấy tên đứng sau (tên thành phố, không phải tên tỉnh)
+    name = min(reversed(WEATHER_TOWNS), key=lambda n: distance_km(point, WEATHER_TOWNS[n]))
+    return (name, WEATHER_TOWNS[name]) if distance_km(point, WEATHER_TOWNS[name]) <= 45 else None
+
+
+def weather_places(trip, days):
+    """Nơi xem thời tiết của từng ngày: theo hoạt động trong ngày, không có thì theo điểm đến."""
+    places = {}
+    for day in days:
+        counts = {}
+        for activity in sorted(trip["schedule"][day], key=_pdf_minutes):
+            point = activity_position(activity)
+            town = (nearest_town(point) or (str(activity.get("name", "")), tuple(point))) if point else None
+            if town:
+                counts[town] = counts.get(town, 0) + 1
+        if counts:
+            places[day] = max(counts, key=counts.get)
+    default = find_town(trip.get("destination", ""))
+    known = [places[day] for day in days if day in places]
+    before = None
+    for day in days:
+        before = places.get(day) or default or before or (known[0] if known else None)
+        if before:
+            places[day] = before
+    return places
+
+
+def load_weather(places):
+    """Trả về ({ngày: (loại, số liệu)}, có lỗi mạng không); loại là "forecast" hoặc "usual"."""
+    today = date.today()
+    limit = today + timedelta(days=FORECAST_DAYS - 1)
+    result, failed = {}, False
+    for town in dict.fromkeys(places.values()):
+        point = town[1]
+        mine = [day for day in places if places[day] == town and day >= str(today)]
+        near = [day for day in mine if day <= str(limit)]
+        try:
+            if near:
+                forecast = get_forecast(point, str(today))
+                result.update({day: ("forecast", forecast[day]) for day in near if day in forecast})
+            far = [day for day in mine if day not in result]
+            if far:
+                usual = get_usual_weather(point, min(far), max(far), today.year)
+                result.update({day: ("usual", usual[day]) for day in far if day in usual})
+        except (requests.RequestException, ValueError, KeyError):
+            failed = True
+            break
+    return result, failed
+
+
+def weather_facts(kind, row):
+    """(biểu tượng, mô tả, nhiệt độ, chuyện mưa, cảnh báo)"""
+    degrees = f"{row['temperature_2m_min']:.0f}–{row['temperature_2m_max']:.0f}°C"
+    if kind == "usual":
+        share = round(row["rainy"], 1)
+        icon, sky = (("🌧️", "Hay mưa") if share >= .5 else ("🌦️", "Thỉnh thoảng mưa") if share >= .2
+                     else ("🌤️", "Ít mưa"))
+        return icon, sky, degrees, f"Khoảng {share * 10:.0f}/10 ngày có mưa", ""
+    icon, sky = WEATHER_CODES.get(row["weather_code"], ("🌡️", ""))
+    chance = row.get("precipitation_probability_max")
+    rain = f"Khả năng mưa {chance:.0f}%" if chance is not None else ""
+    warn = []
+    if row["weather_code"] >= 95:
+        warn.append("dông")
+    if (row.get("precipitation_sum") or 0) >= 50:
+        warn.append("mưa rất to")
+    if (row.get("wind_speed_10m_max") or 0) >= 50:
+        warn.append("gió mạnh")
+    return icon, sky, degrees, rain, f"Chú ý {', '.join(warn)}" if warn else ""
+
+
+def show_weather(trip, days):
+    """Thẻ thời tiết từng ngày của chuyến đi; trả về số liệu để dùng ở phần chi tiết."""
+    today = str(date.today())
+    if days[-1] < today:
+        st.info("Chuyến đi đã kết thúc nên không còn dự báo thời tiết.")
+        return {}
+    places = weather_places(trip, days)
+    if not places:
+        st.info("Chưa biết chuyến này đi đâu để xem thời tiết. Hãy sửa điểm đến thành tên tỉnh "
+                "hoặc nơi du lịch, ví dụ Đà Lạt, hoặc thêm địa điểm vào lịch trình.")
+        return {}
+
+    # Mất mạng thì nghỉ 5 phút mới hỏi lại, để trang không bị chậm ở mỗi lần bấm
+    paused = st.session_state.get("weather_failed")
+    if paused and datetime.now() - paused < timedelta(minutes=5):
+        weather, failed = {}, True
+    else:
+        with st.spinner("Đang xem thời tiết..."):
+            weather, failed = load_weather(places)
+        if failed:
+            st.session_state.weather_failed = datetime.now()
+        else:
+            st.session_state.pop("weather_failed", None)
+
+    cards = []
+    for number, day in enumerate(days, start=1):
+        if day not in weather:
+            continue
+        kind, row = weather[day]
+        icon, sky, degrees, rain, warn = weather_facts(kind, row)
+        cards.append(
+            f'<div class="{kind}"><b>Ngày {number}, {date.fromisoformat(day):%d/%m}</b>'
+            f'{html.escape(places[day][0])}<div class="sky">{icon}</div>'
+            f'<div class="deg">{degrees}</div><div>{sky}</div><div>{rain}</div>'
+            + (f'<div class="warn">{warn}</div>' if warn else "") + "</div>")
+    if cards:
+        show_html(f'<div class="days-weather">{"".join(cards)}</div>')
+
+    if failed:
+        st.warning("Chưa lấy được đủ thời tiết. Có thể đang mất mạng hoặc trang dự báo đang bận, bạn thử lại sau ít phút nhé.")
+        if st.button("Thử lại", key="weather_retry"):
+            st.session_state.pop("weather_failed", None)
+            st.rerun()
+
+    notes = []
+    if any(kind == "forecast" for kind, _ in weather.values()):
+        notes.append("Dự báo có thể thay đổi, ngày càng xa càng kém chắc.")
+    if any(kind == "usual" for kind, _ in weather.values()):
+        notes.append(f"Ô viền đứt là ngày chưa có dự báo: số liệu trung bình {USUAL_YEARS} năm trước "
+                     f"vào cùng dịp. Dự báo thật sẽ hiện khi còn khoảng {FORECAST_DAYS - 1} ngày nữa là tới.")
+    if weather:
+        st.caption(" ".join(notes) + " Dữ liệu: [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).")
+    return weather
+
+
+def weather_line(weather, day):
+    """Một dòng thời tiết ngắn ở đầu mỗi ngày trong lịch trình chi tiết."""
+    if day not in weather:
+        return ""
+    kind, row = weather[day]
+    icon, sky, degrees, rain, warn = weather_facts(kind, row)
+    lead = "Thường" if kind == "usual" else "Dự báo"
+    parts = [sky.lower(), degrees, rain[:1].lower() + rain[1:], warn[:1].lower() + warn[1:]]
+    return f'<div class="day-weather">{icon} {lead}: {", ".join(p for p in parts if p)}</div>'
+
 
 # ==================== XUẤT LỊCH TRÌNH PDF ====================
 
 
-def create_schedule_pdf(trip, days):
-
-    buffer = BytesIO()
-
-        # Tìm font hỗ trợ tiếng Việt trên Windows và Linux
+def _pdf_fonts():
+    """Đăng ký font tiếng Việt, trả về (tên font thường, tên font đậm)."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
+    linux = "/usr/share/fonts/truetype/"
+    candidates = {
+        "ArialPDF": [
+            os.path.join(base_dir, "Font", "DejaVuSans.ttf"),
+            "C:/Windows/Fonts/arial.ttf",
+            linux + "dejavu/DejaVuSans.ttf",
+            linux + "liberation2/LiberationSans-Regular.ttf",
+            linux + "liberation/LiberationSans-Regular.ttf",
+        ],
+        "ArialPDF-Bold": [
+            os.path.join(base_dir, "Font", "DejaVuSans-Bold.ttf"),
+            "C:/Windows/Fonts/arialbd.ttf",
+            linux + "dejavu/DejaVuSans-Bold.ttf",
+            linux + "liberation2/LiberationSans-Bold.ttf",
+            linux + "liberation/LiberationSans-Bold.ttf",
+        ],
+    }
+    for name, paths in candidates.items():
+        path = next((p for p in paths if os.path.isfile(p)), None)
+        if path and name not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(name, path))
 
-    regular_candidates = [
-        os.path.join(base_dir, "Font", "DejaVuSans.ttf"),
-        "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
-
-    bold_candidates = [
-        os.path.join(base_dir, "Font", "DejaVuSans-Bold.ttf"),
-        "C:/Windows/Fonts/arialbd.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]
-
-    font_regular = next(
-        (p for p in regular_candidates if os.path.isfile(p)),
-        None
-    )
-
-    font_bold = next(
-        (p for p in bold_candidates if os.path.isfile(p)),
-        None
-    )
-
-    if font_regular is None:
+    registered = pdfmetrics.getRegisteredFontNames()
+    if "ArialPDF" not in registered:
         raise FileNotFoundError(
             "Không tìm thấy font tiếng Việt. "
-            "Hãy thêm DejaVuSans.ttf vào thư mục fonts."
+            "Hãy thêm DejaVuSans.ttf vào thư mục Font."
         )
+    return "ArialPDF", "ArialPDF-Bold" if "ArialPDF-Bold" in registered else "ArialPDF"
 
-    if "ArialPDF" not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont("ArialPDF", font_regular))
 
-    if font_bold:
-        if "ArialPDF-Bold" not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont("ArialPDF-Bold", font_bold))
-        bold_font = "ArialPDF-Bold"
-    else:
-        bold_font = "ArialPDF"
+PDF_WEEKDAYS = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
 
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        rightMargin=30,
-        leftMargin=30,
-        topMargin=40,
-        bottomMargin=40
-    )
 
-    styles = getSampleStyleSheet()
+def _pdf_money(amount):
+    """5000000 -> 5.000.000 đ"""
+    return f"{amount:,.0f} đ".replace(",", ".")
 
-    title_style = ParagraphStyle(
-        "ScheduleTitle",
-        parent=styles["Title"],
-        fontName=bold_font,
-        fontSize=20,
-        textColor=colors.HexColor("#0756a8"),
-        alignment=TA_CENTER,
-        spaceAfter=15
-    )
 
-    normal_style = ParagraphStyle(
-        "ScheduleNormal",
-        parent=styles["Normal"],
-        fontName="ArialPDF",
-        fontSize=9,
-        leading=13
-    )
+def _pdf_start(activity):
+    return str(activity.get("start_time") or activity.get("time") or "")
 
-    heading_style = ParagraphStyle(
-        "ScheduleHeading",
-        parent=styles["Heading2"],
-        fontName=bold_font,
-        fontSize=13,
-        textColor=colors.HexColor("#0756a8"),
-        spaceBefore=15,
-        spaceAfter=8
-    )
 
-    story = []
+def _pdf_minutes(activity):
+    """Dùng để xếp hoạt động theo giờ; hoạt động chưa có giờ nằm cuối ngày."""
+    try:
+        return time_to_min(_pdf_start(activity))
+    except ValueError:
+        return 24 * 60
 
-    # TIÊU ĐỀ
-    story.append(Paragraph("LỊCH TRÌNH CHUYẾN ĐI", title_style))
 
+def create_schedule_pdf(trip, days):
+    font, bold = _pdf_fonts()
+    glyphs = pdfmetrics.getFont(font).face.charToGlyph
+
+    ink = colors.HexColor("#17353A")
+    teal = colors.HexColor("#1F6F6B")
+    muted = colors.HexColor("#5B7075")
+    rule = colors.HexColor("#CFDDDB")
+    tint = colors.HexColor("#EEF5F3")
+    red = colors.HexColor("#B23621")
+
+    def style(name, size, color=ink, face=font, align=0, **extra):
+        return ParagraphStyle(name, fontName=face, fontSize=size, leading=size * 1.4,
+                              textColor=color, alignment=align, **extra)
+
+    # alignment: 0 = trái, 2 = phải
+    body = style("body", 9)
+    body_bold = style("body_bold", 9, face=bold)
+    number = style("number", 9, align=2)
+    number_bold = style("number_bold", 9, face=bold, align=2)
+    small = style("small", 8, muted)
+    head = style("head", 8, teal, bold)
+    head_right = style("head_right", 8, teal, bold, 2)
+    section = style("section", 13, teal, bold, spaceBefore=18, spaceAfter=7, keepWithNext=1)
+    title = style("title", 21, face=bold)
+    subtitle = style("subtitle", 10.5, muted, spaceBefore=3, spaceAfter=12)
+
+    def text(value):
+        """Bỏ ký tự font không có (như emoji) để PDF không hiện ô vuông."""
+        kept = "".join(ch for ch in unicodedata.normalize("NFC", str(value or ""))
+                       if ch == "\n" or ord(ch) in glyphs)
+        return xml_escape(kept.strip()).replace("\n", "<br/>")
+
+    def show_date(day):
+        return f"{datetime.strptime(day, '%Y-%m-%d'):%d/%m/%Y}"
+
+    def weekday(day):
+        return PDF_WEEKDAYS[datetime.strptime(day, "%Y-%m-%d").weekday()]
+
+    # ---------- Tính số liệu ----------
     members = int(trip.get("members", 1) or 1)
     budget = float(trip.get("budget", 0) or 0)
+    schedule = trip.get("schedule") or {}
+    plan = {day: sorted(schedule.get(day) or [], key=_pdf_minutes) for day in days}
 
-    story.append(Paragraph(
-        f"<b>Tên chuyến đi:</b> {xml_escape(str(trip.get('name', '')))}",
-        normal_style
-    ))
+    def cost(activity):
+        return int(activity.get("price_per_person", 0) or 0) * members
 
-    story.append(Paragraph(
-        f"<b>Điểm đến:</b> {xml_escape(str(trip.get('destination', '')))}",
-        normal_style
-    ))
+    day_cost = {day: sum(map(cost, plan[day])) for day in days}
+    total = sum(day_cost.values())
+    count = sum(len(items) for items in plan.values())
+    remaining = budget - total
 
-    story.append(Paragraph(
-        f"<b>Thời gian:</b> "
-        f"{xml_escape(str(trip.get('start_date', '')))} - "
-        f"{xml_escape(str(trip.get('end_date', '')))}",
-        normal_style
-    ))
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4,
+        leftMargin=42, rightMargin=42, topMargin=42, bottomMargin=48,
+        title=f"Lịch trình {trip.get('name', '')}", author="Travel Planner"
+    )
+    width = doc.width
 
-    story.append(Paragraph(
-        f"<b>Số thành viên:</b> {members} người",
-        normal_style
-    ))
-
-    story.append(Paragraph(
-        f"<b>Ngân sách ban đầu:</b> {budget:,.0f} VNĐ",
-        normal_style
-    ))
-
-    story.append(Spacer(1, 15))
-
-    # LỊCH TRÌNH TỪNG NGÀY
-    schedule = trip.get("schedule", {})
-    total_expense = 0
-
-    for day_index, day in enumerate(days):
-
-        story.append(Paragraph(
-            f"NGÀY {day_index + 1}: {xml_escape(str(day))}",
-            heading_style
-        ))
-
-        activities = schedule.get(day, [])
-
-        if not activities:
-            story.append(Paragraph(
-                "Chưa có hoạt động nào.",
-                normal_style
-            ))
-            continue
-
-        table_data = [[
-            "STT",
-            "Thời gian",
-            "Hoạt động",
-            "Địa điểm",
-            "Giá/người",
-            "Tổng tiền",
-            "Ghi chú"
-        ]]
-
-        for i, activity in enumerate(activities, start=1):
-
-            time_display = activity.get(
-                "time",
-                activity.get("start_time", "")
-            )
-
-            if activity.get("end_time"):
-                time_display += " - " + activity["end_time"]
-
-            # Tính chi phí theo số thành viên hiện tại
-            price = int(activity.get("price_per_person", 0) or 0)
-            amount = price * members
-
-            total_expense += amount
-
-            table_data.append([
-                str(i),
-
-                Paragraph(
-                    xml_escape(str(time_display)),
-                    normal_style
-                ),
-
-                Paragraph(
-                    xml_escape(str(activity.get("name", ""))),
-                    normal_style
-                ),
-
-                Paragraph(
-                    xml_escape(str(activity.get("location", ""))),
-                    normal_style
-                ),
-
-                Paragraph(
-                    f"{price:,.0f}",
-                    normal_style
-                ),
-
-                Paragraph(
-                    f"{amount:,.0f}",
-                    normal_style
-                ),
-
-                Paragraph(
-                    xml_escape(str(activity.get("note", ""))),
-                    normal_style
-                )
-            ])
-
-        table = Table(
-            table_data,
-            colWidths=[25, 55, 95, 75, 65, 75, 80],
-            repeatRows=1
-        )
-
-        table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0),
-             colors.HexColor("#0756a8")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), bold_font),
-            ("FONTNAME", (0, 1), (-1, -1), "ArialPDF"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8),
-            ("GRID", (0, 0), (-1, -1), 0.5,
-             colors.HexColor("#d6e3f2")),
-            ("BACKGROUND", (0, 1), (-1, -1),
-             colors.white),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-            ("TOPPADDING", (0, 0), (-1, -1), 7),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
-        ]))
-
-        story.append(table)
-        story.append(Spacer(1, 10))
-
-    # TỔNG KẾT CHI PHÍ
-    story.append(Paragraph(
-        "TỔNG KẾT CHI PHÍ CHUYẾN ĐI",
-        heading_style
-    ))
-
-    remaining = budget - total_expense
-
-    summary_data = [
-        ["Nội dung", "Số tiền (VNĐ)"],
-        ["Ngân sách ban đầu", f"{budget:,.0f}"],
-        ["Tổng chi phí hoạt động", f"{total_expense:,.0f}"],
-        ["Ngân sách còn lại", f"{remaining:,.0f}"]
+    # Kiểu bảng chung: chỉ kẻ ngang, số tiền canh phải cho dễ so sánh
+    grid = [
+        ("BACKGROUND", (0, 0), (-1, 0), tint),
+        ("LINEBELOW", (0, 0), (-1, 0), 1, teal),
+        ("LINEBELOW", (0, 1), (-1, -1), 0.5, rule),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]
+    total_row = [
+        ("LINEABOVE", (0, -1), (-1, -1), 1, teal),
+        ("BACKGROUND", (0, -1), (-1, -1), tint),
     ]
 
-    summary_table = Table(
-        summary_data,
-        colWidths=[300, 170]
+    def make_table(rows, shares, extra=()):
+        table = Table(rows, colWidths=[width * s for s in shares], repeatRows=1, splitInRow=1)
+        table.setStyle(TableStyle(grid + list(extra)))
+        return table
+
+    # ---------- Đầu trang ----------
+    story = [
+        Paragraph(text(trip.get("name")) or "Chuyến đi", title),
+        Paragraph(f"Lịch trình chuyến đi {text(trip.get('destination'))}", subtitle),
+    ]
+
+    facts = [
+        ("Thời gian", f"{show_date(days[0])}<br/>đến {show_date(days[-1])}"),
+        ("Số ngày", f"{len(days)} ngày"),
+        ("Số người", f"{members} người"),
+        ("Ngân sách", _pdf_money(budget) if budget else "Chưa nhập"),
+        ("Chi phí dự kiến", _pdf_money(total)),
+    ]
+    fact_table = Table(
+        [[Paragraph(label, small) for label, _ in facts],
+         [Paragraph(value, body_bold) for _, value in facts]],
+        colWidths=[width * s for s in (.22, .14, .15, .235, .255)]
     )
-
-    summary_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0),
-         colors.HexColor("#0756a8")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), bold_font),
-        ("FONTNAME", (0, 1), (-1, -1), "ArialPDF"),
-        ("GRID", (0, 0), (-1, -1), 0.5,
-         colors.HexColor("#d6e3f2")),
-        ("ALIGN", (1, 1), (1, -1), "RIGHT"),
-        ("BACKGROUND", (0, 1), (-1, -1), colors.white),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-        ("TOPPADDING", (0, 0), (-1, -1), 8),
+    fact_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), tint),
+        ("LINEABOVE", (0, 0), (-1, 0), 2, teal),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, 0), 9),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 0),
+        ("TOPPADDING", (0, 1), (-1, 1), 2),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 10),
     ]))
+    story.append(fact_table)
 
-    story.append(summary_table)
+    # ---------- 1. Tổng quan ----------
+    story.append(Paragraph("1. Tổng quan từng ngày", section))
+    rows = [[Paragraph("Ngày", head), Paragraph("Thứ, ngày", head),
+             Paragraph("Bắt đầu", head), Paragraph("Số hoạt động", head_right),
+             Paragraph("Chi phí cả nhóm", head_right)]]
+    for i, day in enumerate(days, start=1):
+        first = _pdf_start(plan[day][0]) if plan[day] else ""
+        rows.append([
+            Paragraph(f"Ngày {i}", body_bold),
+            Paragraph(f"{weekday(day)}, {show_date(day)}", body),
+            Paragraph(text(first) or "–", body),
+            Paragraph(str(len(plan[day])), number),
+            Paragraph(_pdf_money(day_cost[day]), number),
+        ])
+    rows.append([Paragraph("Tổng", body_bold), "", "",
+                 Paragraph(str(count), number_bold), Paragraph(_pdf_money(total), number_bold)])
+    story.append(make_table(rows, (.14, .31, .13, .18, .24), total_row))
 
-    doc.build(story)
+    # ---------- 2. Lịch trình chi tiết ----------
+    story.append(Paragraph("2. Lịch trình chi tiết", section))
+    for i, day in enumerate(days, start=1):
+        day_head = Paragraph(
+            f'<font name="{bold}" size="11">Ngày {i}</font>'
+            f'&nbsp;&nbsp;<font color="#5B7075">{weekday(day)}, {show_date(day)}</font>',
+            style(f"day{i}", 9.5, spaceBefore=4 if i == 1 else 14, spaceAfter=5, keepWithNext=1))
+        story.append(day_head)
 
-    buffer.seek(0)
+        if not plan[day]:
+            story.append(Paragraph("Chưa có hoạt động nào.", small))
+            continue
+
+        rows = [[Paragraph("Giờ", head), Paragraph("Hoạt động", head), Paragraph("Loại", head),
+                 Paragraph("Giá mỗi người", head_right), Paragraph("Cả nhóm", head_right)]]
+        for activity in plan[day]:
+            when = text(_pdf_start(activity)) or "–"
+            if activity.get("end_time"):
+                when += f" – {text(activity['end_time'])}"
+
+            detail = [Paragraph(text(activity.get("name")) or "Hoạt động", body_bold)]
+            address = activity_address(activity)
+            if text(address):
+                detail.append(Paragraph(f"Địa chỉ: {text(address)}", small))
+            elif text(activity.get("location")):
+                detail.append(Paragraph(f"Địa điểm: {text(activity['location'])}", small))
+            if text(activity.get("note")):
+                detail.append(Paragraph(f"Ghi chú: {text(activity['note'])}", small))
+
+            price = int(activity.get("price_per_person", 0) or 0)
+            category = EXPLORE_CATS.get(activity.get("category"))
+            rows.append([
+                Paragraph(when, body),
+                detail,
+                Paragraph(f'<font color="{category[3]}">{category[1]}</font>' if category else "Khác", body),
+                Paragraph(_pdf_money(price) if price else "–", number),
+                Paragraph(_pdf_money(cost(activity)) if price else "–", number),
+            ])
+        rows.append([Paragraph("Tổng ngày", body_bold), "", "", "",
+                     Paragraph(_pdf_money(day_cost[day]), number_bold)])
+        story.append(make_table(rows, (.17, .34, .14, .17, .18), total_row))
+
+    if any(not int(a.get("price_per_person", 0) or 0) for items in plan.values() for a in items):
+        story.append(Spacer(1, 6))
+        story.append(Paragraph("Dấu – ở cột giá: hoạt động miễn phí hoặc chưa nhập giá.", small))
+
+    # ---------- 3. Chi phí ----------
+    groups = [(label, sum(cost(a) for items in plan.values() for a in items if a.get("category") == key))
+              for key, (_, label, _, _) in EXPLORE_CATS.items()]
+    groups.append(("Khác", total - sum(amount for _, amount in groups)))
+
+    rows = [[Paragraph("Khoản", head), Paragraph("Tỉ lệ", head_right),
+             Paragraph("Mỗi người", head_right), Paragraph("Cả nhóm", head_right)]]
+    for label, amount in groups:
+        if amount:
+            share = f"{amount / total * 100:.1f}%".replace(".", ",")
+            rows.append([Paragraph(label, body), Paragraph(share, number),
+                         Paragraph(_pdf_money(amount / members), number),
+                         Paragraph(_pdf_money(amount), number)])
+    rows.append([Paragraph("Tổng chi phí dự kiến", body_bold),
+                 Paragraph("100%" if total else "–", number_bold),
+                 Paragraph(_pdf_money(total / members), number_bold),
+                 Paragraph(_pdf_money(total), number_bold)])
+    cost_part = [Paragraph("3. Chi phí", section), make_table(rows, (.37, .15, .23, .25), total_row)]
+
+    if budget:
+        over = remaining < 0
+        result = style("result", 10, red if over else teal, bold, 2)
+        balance = Table([
+            ["", Paragraph("Ngân sách", body), Paragraph(_pdf_money(budget), number)],
+            ["", Paragraph("Chi phí dự kiến", body), Paragraph(_pdf_money(total), number)],
+            ["", Paragraph("Vượt ngân sách" if over else "Còn lại", body_bold),
+             Paragraph(_pdf_money(abs(remaining)), result)],
+        ], colWidths=[width * s for s in (.48, .27, .25)])
+        balance.setStyle(TableStyle(grid[3:] + [
+            ("LINEBELOW", (1, 0), (-1, -1), 0.5, rule),
+            ("LINEABOVE", (1, -1), (-1, -1), 1, red if over else teal),
+        ]))
+        cost_part += [Spacer(1, 12), balance]
+    story.append(KeepTogether(cost_part))
+
+    # ---------- Chân trang ----------
+    footer_name = f"{trip.get('name', '')} · {trip.get('destination', '')}"
+    footer_name = "".join(ch for ch in footer_name if ord(ch) in glyphs)
+    while footer_name and pdfmetrics.stringWidth(footer_name, font, 8) > width - 70:
+        footer_name = footer_name[:-1]
+
+    def footer(page, document):
+        page.saveState()
+        page.setStrokeColor(rule)
+        page.setLineWidth(0.5)
+        page.line(document.leftMargin, 36, A4[0] - document.rightMargin, 36)
+        page.setFont(font, 8)
+        page.setFillColor(muted)
+        page.drawString(document.leftMargin, 24, footer_name)
+        page.drawRightString(A4[0] - document.rightMargin, 24, f"Trang {page.getPageNumber()}")
+        page.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return buffer.getvalue()
 
 
+# ==================== GỢI Ý LỊCH TRÌNH ====================
+PLAN_RADIUS = 60       # chỉ gợi ý những nơi trong khoảng này quanh điểm đến (km, đường chim bay)
+PLAN_MEAL_RADIUS = 12  # quán ăn cách chỗ đang chơi hoặc trung tâm không quá (km)
+PLAN_FAR_MEAL = 30     # quanh chỗ chơi không có quán thì chịu đi xa hơn, tới mức này (km)
+PLAN_MEAL_PRICE = 70_000  # giá ước chừng cho bữa tự chọn
+PLAN_PACES = {"Vừa phải": 2, "Thong thả": 1}  # số nơi chơi mỗi buổi
+
+# Những thứ không xếp tự động được: tour dài ngày, lễ hội theo mùa, chợ họp theo phiên...
+PLAN_SKIP_UNITS = ("tour", "đêm", "buổi học", "lượt bay", "người, thuê hướng dẫn", "vé tàu cao tốc một chiều")
+PLAN_SKIP_WORDS = ("lễ hội|^hội|festival|trekking|chợ phiên|chợ tình|chợ viềng|săn mây|đón bình minh|xem thú đêm"
+                   "|câu mực|cột mốc|cửa khẩu|vincom|sân bay|leo sống lưng")
+PLAN_EVENING_WORDS = ("chợ đêm|phố đi bộ|múa rối|rối nước|nghe|show|phố tạ hiện|phố tây|phố ẩm thực|thả đèn"
+                      "|cầu rồng|cầu tình yêu|cầu đi bộ|quảng trường|landmark|grand world|thị trấn hoàng hôn")
+# Chỉ hợp buổi tối, ban ngày không xếp
+PLAN_NIGHT_ONLY = "chợ đêm|phố đi bộ|múa rối|rối nước|nghe|show|phố tạ hiện|phố tây|phố ẩm thực|thả đèn"
+PLAN_LONG_WORDS = [  # từ khóa -> số phút nên dành ra
+    ("vinwonders|vinpearl|sun world|safari|asia park|đại nam|bà nà|cầu vàng|fansipan|cáp treo hòn thơm|yên tử|núi bà đen", 210),
+    ("vườn quốc gia|^vịnh|^đảo|cù lao|tràng an|tam cốc|chùa hương|rừng tràm|địa đạo|^núi|^đỉnh|suối khoáng"
+     "|công viên nước|tắm bùn|chợ nổi|du thuyền|lặn", 150),
+    ("bảo tàng|^thác|^động|^hang|^bãi|^biển|đại nội|hoàng thành|phố cổ|làng|thung lũng|khu du lịch|^đồi", 90),
+]
+PLAN_SNACK_WORDS = ("cà phê|^kem|^chè|sữa|atisô|bánh tráng nướng|bánh tráng trộn|bột chiên|phá lấu|súp cua|giá bể"
+                    "|^khoai|^chuối|thắng dền|coóng phù|bánh coóng phù|yến sào|bánh tam giác mạch|cơm dừa|bánh đúc")
+PLAN_BREAKFAST_WORDS = ("^bún|^phở|^bánh mì|^xôi|^cháo|^hủ tiếu|^mì|^miến|^bánh cuốn|^bánh ướt|^bánh canh|^bánh đa"
+                        "|^bánh mướt|^bánh căn|^bánh bèo|^cơm tấm|^cơm hến|^cao lầu|^súp lươn|^bánh tằm|^ram bánh mướt"
+                        "|^bánh hỏi|^bánh khoái|^bò kho")
+PLAN_DINNER_WORDS = "^lẩu|nướng|quay|hải sản|^cua|^tôm|^ghẹ|^gà|^bò|^dê|^vịt|^cá|^lợn|^cừu|^ốc|^mực|đồ nướng|gỏi"
+PLAN_NO_MEAL_WORDS = "^rượu|^dế|^đuông|^bò cạp|^chuột|^nem chua|^tré|canh tiết|nậm pịa|lam nhọ|^rêu|^sam|^rau|^măng|^ngọn|^cải|^nộm|^vả|^cà đắng"
+# Món phổ biến ở nhiều nơi, xen với đặc sản của tỉnh để các bữa không lặp lại.
+# Quán của từng món nằm trong quan_an.json. (thấp, cao: nghìn đồng một người; bữa hợp, hợp nhất đứng trước)
+COMMON_DISHES = {
+    "Phở bò": (35, 70, "breakfast"), "Phở gà": (35, 65, "breakfast"), "Bún bò Huế": (35, 65, "breakfast"),
+    "Bún riêu cua": (30, 55, "breakfast lunch"), "Bún cá": (30, 55, "breakfast lunch"),
+    "Bún mắm": (35, 65, "lunch breakfast"), "Bún ốc": (30, 60, "breakfast lunch"),
+    "Miến lươn": (40, 70, "breakfast lunch"), "Bánh mì": (15, 35, "breakfast"),
+    "Bánh cuốn": (25, 50, "breakfast"), "Bánh canh": (30, 55, "breakfast lunch"),
+    "Bánh ướt": (25, 50, "breakfast"), "Bánh bèo": (25, 50, "breakfast"), "Xôi": (15, 35, "breakfast"),
+    "Cháo lòng": (30, 50, "breakfast"), "Hủ tiếu": (30, 60, "breakfast"), "Mì Quảng": (30, 60, "breakfast lunch"),
+    "Bò kho": (35, 60, "breakfast"), "Bò né": (45, 80, "breakfast"), "Mì vằn thắn": (35, 60, "breakfast lunch"),
+    "Cơm tấm": (35, 65, "lunch breakfast"), "Bún chả": (35, 65, "lunch"), "Bún đậu mắm tôm": (40, 80, "lunch"),
+    "Bún thịt nướng": (30, 55, "lunch"), "Cơm gà": (40, 70, "lunch dinner"), "Cơm niêu": (70, 150, "dinner lunch"),
+    "Cơm bình dân": (35, 60, "lunch"), "Bánh xèo": (35, 80, "lunch dinner"), "Nem nướng": (45, 90, "lunch dinner"),
+    "Bánh tráng cuốn thịt heo": (60, 120, "lunch dinner"), "Cháo vịt": (50, 120, "dinner lunch"),
+    "Vịt quay": (70, 150, "dinner"), "Lẩu bò": (100, 200, "dinner"), "Lẩu gà": (100, 200, "dinner"),
+    "Lẩu dê": (120, 250, "dinner"), "Lẩu cá": (100, 200, "dinner"), "Lẩu hải sản": (120, 250, "dinner"),
+    "Lẩu cua đồng": (100, 200, "dinner"), "Lẩu nấm": (120, 250, "dinner"), "Gà nướng": (90, 180, "dinner lunch"),
+    "Bò nướng": (100, 220, "dinner"), "Đồ nướng": (120, 250, "dinner"), "Hải sản": (150, 300, "dinner lunch"),
+    "Ốc": (60, 150, "dinner"), "Cá nướng": (90, 180, "dinner lunch"), "Chè": (15, 35, "snack"),
+    "Đặc sản địa phương": (100, 200, "dinner lunch"), "Quán ăn địa phương": (60, 140, "lunch dinner breakfast"),
+    "Kem": (15, 45, "snack"), "Sữa chua": (15, 35, "snack"), "Bánh tráng nướng": (20, 45, "snack"),
+    "Cà phê": (20, 55, "snack"),
+}
+# Hai mục này là tên chung, mỗi quán một món khác nhau nên được gợi ý lại ở quán khác
+PLAN_GENERAL_FOODS = ("Đặc sản địa phương", "Quán ăn địa phương")
+# Nơi chưa có quán nào trong dữ liệu thì gợi ý tên món dễ gặp ở khắp nơi
+EASY_DISHES = {
+    "breakfast": ["Phở bò", "Bánh mì", "Xôi", "Bún bò Huế", "Phở gà", "Bánh cuốn"],
+    "lunch": ["Cơm bình dân", "Cơm gà", "Bún chả", "Cơm tấm"],
+    "dinner": ["Lẩu gà", "Gà nướng", "Cơm niêu", "Lẩu bò", "Đồ nướng"],
+}
+EATERY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quan_an.json")
+PLAN_MEALS = {"breakfast": "Ăn sáng", "lunch": "Ăn trưa", "dinner": "Ăn tối"}
+
+
+def _has_any(name, words):
+    text = " " + re.sub(r"[^\w]+", " ", unicodedata.normalize("NFC", name).lower()).strip() + " "
+    return any(_has_word(text, word) for word in words.split("|"))
+
+
+def _clock(minutes):
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def common_foods(center):
+    """Món phổ biến có quán quanh điểm đến, món nào nhiều quán thì xếp trước."""
+    try:
+        with open(EATERY_FILE, "r", encoding="utf-8") as f:
+            eateries = json.load(f)
+    except (OSError, ValueError):
+        return []
+    foods = []
+    for name, (low, high, meals) in COMMON_DISHES.items():
+        shops, popular = [], 0
+        for title, address, lat, lon, count, *mark in eateries.get(name, []):
+            km = distance_km(center, (lat, lon))
+            if km <= PLAN_RADIUS and _island(center) == _island((lat, lon)):
+                # mark: 1 là quán được các trang du lịch giới thiệu, 2 là thêm vị trí chỉ ước chừng
+                shops.append({"n": title, "a": address, "p": [lat, lon], "t": bool(mark), "k": mark == [2]})
+                popular = max(popular, count) if km <= PLAN_MEAL_RADIUS else popular
+        if shops:
+            foods.append({"name": name, "location": shops[0]["a"].split(", ")[-1], "category": "food",
+                          "shops": shops, "price": round((low + high) / 2 / 5) * 5000, "unit": "người",
+                          "rank": -popular, "meals": tuple(meals.split()), "minutes": 60})
+    foods.sort(key=lambda food: food["rank"])
+    for index, food in enumerate(foods):
+        food["rank"] = 30 if food["name"] == "Quán ăn địa phương" else 6 + index * .5
+    return foods
+
+
+@st.cache_data(show_spinner=False)
+def plan_candidates(center, modified):
+    """Các nơi chơi và món ăn quanh điểm đến có thể đưa vào lịch.
+
+    rank: thứ tự trong danh sách của tỉnh (nơi nổi tiếng nằm trước), cộng thêm khi ở xa.
+    """
+    places = _read_positions(modified)
+
+    def find(name, province):
+        return places.get(_norm(f"{name}|{province}")) or places.get(_norm(name)) or {}
+
+    # Tỉnh chính là tỉnh có nơi chơi gần điểm đến nhất; nơi của tỉnh bên cạnh xếp sau
+    home = min((distance_km(center, find(name, province)["p"]), province)
+               for province, info in DESTINATIONS.items() for name in info["attractions"]
+               if "p" in find(name, province))[1]
+    sights, foods = [], []
+    for province, info in DESTINATIONS.items():
+        # Tỉnh nhỏ gọn thì món chưa có địa chỉ quán vẫn gợi ý được; tỉnh rộng thì dễ sai vùng
+        compact = province == home and all(
+            distance_km(center, WEATHER_TOWNS[town]) <= PLAN_RADIUS
+            for town in [province, *info["aka"]] if town in WEATHER_TOWNS)
+        for category in ("attractions", "entertainment"):
+            for index, name in enumerate(info[category]):
+                spot = find(name, province)
+                price = suggest_price(name, category)
+                if "p" not in spot or not price or _has_any(name, PLAN_SKIP_WORDS):
+                    continue
+                if price[2].startswith(PLAN_SKIP_UNITS):
+                    continue
+                point = tuple(spot["p"])
+                km = distance_km(center, point)
+                boat = (_island(center) != _island(point) or price[2].startswith("vé tàu")
+                        or "chưa gồm tàu" in price[2])
+                if km > (20 if boat else PLAN_RADIUS):
+                    continue
+                sights.append({
+                    "name": name, "location": province, "category": category, "point": point,
+                    "price": price_middle(price), "unit": price[2], "boat": boat,
+                    "rank": (index + km * .4 + price_middle(price) / 100_000
+                             + (4 if category == "entertainment" else 0)
+                             + (8 if province != home else 0) - (6 if name.startswith("Vịnh ") else 0)),
+                    "minutes": 240 if boat else next(
+                        (m for words, m in PLAN_LONG_WORDS if _has_any(name, words)), 60),
+                    "evening": _has_any(name, PLAN_EVENING_WORDS),
+                    "night_only": _has_any(name, PLAN_NIGHT_ONLY),
+                })
+        for index, name in enumerate(info["food"]):
+            spot = find(name, province)
+            price = suggest_price(name, "food")
+            if not price or "mua về" in price[2] or price[2] in ("kg", "gói") or _has_any(name, PLAN_NO_MEAL_WORDS):
+                continue
+            shops = [shop for shop in spot.get("e", []) if distance_km(center, shop["p"]) <= PLAN_RADIUS
+                     and _island(center) == _island(shop["p"])]
+            if not shops:
+                near = find_town(spot["r"]) if spot.get("r") else None
+                if spot.get("e") or province != home or not (distance_km(center, near[1]) <= 25 if near else
+                                         compact and not spot.get("r")):
+                    continue
+            middle = price_middle(price)
+            if _has_any(name, PLAN_SNACK_WORDS):
+                meals = ("snack",)
+            elif _has_any(name, PLAN_BREAKFAST_WORDS) and middle <= 100_000:
+                meals = ("breakfast", "lunch")
+            elif _has_any(name, PLAN_DINNER_WORDS) or price[2].startswith("người"):
+                meals = ("dinner", "lunch")
+            elif name.startswith("Bánh") and not name.startswith(("Bánh xèo", "Bánh tráng")):
+                meals = ("lunch",)
+            else:
+                meals = ("lunch", "dinner")
+            foods.append({"name": name, "location": province, "category": "food", "shops": shops,
+                          "price": middle, "unit": price[2], "rank": index, "meals": meals, "minutes": 60})
+    # Bỏ món phổ biến đã có trong đặc sản của vùng ("Cơm gà" khi đã có "Cơm gà Hội An")
+    local = [f" {food['name'].lower()} " for food in foods if food["shops"]]
+    foods += [food for food in common_foods(center)
+              if not any(f" {food['name'].lower()} " in name for name in local)]
+    return sights, foods
+
+
+def _closed(sight, day):
+    """Những nơi thường đóng cửa cố định theo thứ trong tuần."""
+    weekday = date.fromisoformat(day).weekday()
+    if sight["name"].startswith("Lăng Chủ tịch"):
+        return weekday in (0, 4)
+    return weekday == 0 and _has_any(sight["name"], "bảo tàng|nhà cổ|hoàng thành")
+
+
+def _plan_minutes(before, after):
+    """Số phút đi lại; đi tàu ra đảo thì tính chừng 45 phút."""
+    if not before or not after:
+        return 0
+    return estimate_travel(before, after)[1] or 45
+
+
+def plan_activity(choice, start, end, shop=None):
+    """Tạo hoạt động từ một nơi được chọn, cùng dạng với hoạt động thêm ở trang Khám phá."""
+    note = ""
+    if choice["category"] == "food" and not shop and choice["location"]:
+        note = "Chưa có địa chỉ quán, bạn tìm quán gần chỗ đang chơi."
+    elif choice.get("boat"):
+        note = "Phải đi tàu, nên đặt vé trước."
+    elif "chưa gồm" in choice["unit"]:
+        note = f"Giá {choice['unit']}."
+    elif choice["name"].startswith("Chợ nổi"):
+        note = "Chợ đông nhất lúc sáng sớm, khoảng 5 đến 7 giờ."
+    activity = {
+        "id": str(uuid.uuid4()), "start_time": _clock(start), "end_time": _clock(end),
+        "name": choice["name"], "location": choice["location"], "note": note,
+        "category": choice["category"], "price_per_person": int(choice["price"]), "suggested": True,
+    }
+    if shop:
+        set_shop(activity, shop)
+        if shop.get("t"):
+            activity["note"] = "Quán được các trang du lịch giới thiệu."
+        if choice["name"] == "Quán ăn địa phương" and start < 10 * 60:
+            activity["note"] = "Nên hỏi trước quán có bán buổi sáng không."
+    return activity
+
+
+def _free_start(start, minutes, latest_end, busy):
+    """Giờ bắt đầu sớm nhất không trùng hoạt động đã có, None nếu không còn chỗ."""
+    start = -(-start // 15) * 15
+    while start + minutes <= latest_end:
+        if not has_conflict(busy, _clock(start), _clock(start + minutes)):
+            return start
+        start += 15
+    return None
+
+
+def make_plan(center, days, kept, limit, per_half, first_start, last_end, trip_days, used=(), seed=0):
+    """Xếp lịch cho từng ngày: {ngày: [hoạt động]}.
+
+    kept: hoạt động đã có của từng ngày, được giữ nguyên và né giờ.
+    limit: số tiền tối đa cho một người (None là không giới hạn).
+    """
+    modified = os.path.getmtime(POSITION_FILE) if os.path.exists(POSITION_FILE) else 0
+    sights, foods = plan_candidates(center, modified)
+    home = min(sights, key=lambda s: distance_km(center, s["point"]))["location"] if sights else ""
+    shuffle = random.Random(seed)
+    jitter = {item["name"]: shuffle.uniform(0, 22) if seed else 0 for item in sights + foods}
+    last_kind = {}  # chữ đầu của món ở bữa cùng loại hôm trước: "phở", "bún", "lẩu"...
+    used_names, used_shops, used_points = set(used), set(), []
+    times = {}  # số lần mỗi món đã có trong lịch
+    had_boat = False
+    left = limit
+    plan = {}
+
+    for number, day in enumerate(days):
+        busy = list(kept.get(day, []))
+        plan[day] = result = []
+        clock = first_start if day == trip_days[0] else 7 * 60 + 30
+        day_end = last_end if day == trip_days[-1] else 21 * 60 + 30
+        money = None if left is None else left / (len(days) - number)
+        where = center
+        spent = 0
+
+        def affordable(price, reserve=0):
+            return money is None or price == 0 or spent + price + reserve <= money
+
+        def add(choice, start, shop=None, minutes=None):
+            nonlocal clock, where, spent
+            end = start + (minutes or choice["minutes"])
+            activity = plan_activity(choice, start, end, shop)
+            result.append(activity)
+            busy.append(activity)
+            clock, spent = end, spent + choice["price"]
+            where = tuple(shop["p"]) if shop else choice.get("point", where)
+            if choice["location"]:
+                used_names.add(choice["name"])
+            if shop:
+                used_shops.add(shop["n"])
+                times[choice["name"]] = times.get(choice["name"], 0) + 1
+
+        def meal(kind, earliest, latest, minutes):
+            """latest: giờ muộn nhất còn hợp để bắt đầu bữa này."""
+            here = where
+            options = []
+            eaten = {a["name"] for a in busy if a["name"] not in PLAN_GENERAL_FOODS}
+            eaten_at = {a.get("venue") for a in busy}
+            today = [a["name"].split()[0] for a in result if a["category"] == "food"]
+            for food in foods:
+                if kind not in food["meals"] or food["name"] in eaten or not affordable(food["price"]):
+                    continue
+                # Ăn lại món cũ thì phải sang quán khác, và chỉ khi hết món mới
+                general = food["name"] in PLAN_GENERAL_FOODS
+                again = (6 if general else 60 * max(1, times.get(food["name"], 0))) if food["name"] in used_names else 0
+                first_word = food["name"].split()[0]
+                again += 8 * (first_word in today) + 6 * (first_word == last_kind.get(kind))
+                near = [shop for shop in food["shops"] if distance_km(here, shop["p"]) <= PLAN_MEAL_RADIUS
+                        or (kind == "dinner" and distance_km(center, shop["p"]) <= PLAN_MEAL_RADIUS)]
+                shops = [shop for shop in near if shop["n"] not in used_shops]
+                if not shops and near and not any(shop["n"] in eaten_at for shop in near):
+                    # Nơi ít quán: hết quán mới thì quay lại quán đã ăn hôm trước
+                    shops, again = near, again + 500
+                if not shops:
+                    far = [shop for shop in food["shops"] if distance_km(here, shop["p"]) <= PLAN_FAR_MEAL
+                           and _island(here) == _island(shop["p"])]
+                    if far:
+                        shop = min(far, key=lambda s: distance_km(here, s["p"]))
+                        travel = _plan_minutes(here, tuple(shop["p"]))
+                        if _free_start(max(clock + travel, earliest), minutes,
+                                       min(latest + minutes, day_end), busy) is not None:
+                            options.append((2000 + distance_km(here, shop["p"]) * 10 + again,
+                                            food["name"], food, shop))
+                    if not food["shops"] and again < 60:
+                        # Món chưa có địa chỉ quán chỉ dùng khi không còn quán nào gần đây
+                        options.append((5000 + food["rank"] + again, food["name"], food, None))
+                    continue
+                # Quán được giới thiệu thì đi xa thêm 3 km vẫn đáng
+                shop = min(shops, key=lambda s: distance_km(here, s["p"]) - 3 * bool(s.get("t")))
+                score = (food["rank"] + food["meals"].index(kind) * 6 + distance_km(here, shop["p"]) * 2
+                         + jitter[food["name"]] + again - 5 * bool(shop.get("t")))
+                # Bữa sáng thì tiệm bán đồ sáng luôn đứng trước quán ăn nói chung
+                score += 300 * (kind == "breakfast" and food["name"] == "Quán ăn địa phương")
+                options.append((score, food["name"], food, shop))
+            food, shop = min(options, key=lambda option: option[:2])[2:] if options else (None, None)
+            if not options:
+                # Quanh đây không có quán nào: gợi ý món dễ tìm, hết nữa mới để tự chọn
+                easy = [name for name in EASY_DISHES[kind] if name not in used_names and name not in eaten
+                        and affordable(sum(COMMON_DISHES[name][:2]) * 500)]
+                if easy:
+                    low, high, _ = COMMON_DISHES[easy[0]]
+                    food, shop = {"name": easy[0], "location": home, "category": "food", "unit": "",
+                                  "price": round((low + high) / 2 / 5) * 5000}, None
+                elif not food:
+                    food = {"name": f"{PLAN_MEALS[kind]} tự chọn", "location": "", "category": "food",
+                            "unit": "", "price": PLAN_MEAL_PRICE if affordable(PLAN_MEAL_PRICE) else 40_000}
+            near_by = shop and distance_km(where, shop["p"]) <= PLAN_MEAL_RADIUS
+            travel = _plan_minutes(where, tuple(shop["p"])) if shop and not (kind == "breakfast" and near_by) else 0
+            start = _free_start(max(clock + travel, earliest), minutes, min(latest + minutes, day_end), busy)
+            if start is not None:
+                add(food, start, shop, minutes)
+                last_kind[kind] = food["name"].split()[0]
+
+        def visit(latest_end, reserve, evening=False, morning=False):
+            nonlocal had_boat
+            options = []
+            for sight in sights:
+                if (sight["name"] in used_names or sight["evening" if evening else "night_only"] != evening
+                        or _closed(sight, day) or not affordable(sight["price"], reserve)):
+                    continue
+                if any(distance_km(sight["point"], point) < .03 for point in used_points):
+                    continue  # hai tên của cùng một chỗ
+                if sight["boat"] and (had_boat or evening or not morning or where_sights):
+                    continue
+                if not morning and _has_any(sight["name"], "lăng chủ tịch|chợ nổi"):
+                    continue
+                km = distance_km(where, sight["point"])
+                if km > (8 if evening else 40 if where_sights else PLAN_RADIUS):
+                    continue
+                minutes = 75 if evening else sight["minutes"]
+                # Đi tàu mất cả buổi sáng, cho phép về muộn hơn một chút
+                start = _free_start(clock + _plan_minutes(where, sight["point"]), minutes,
+                                    min(latest_end + 45, day_end) if sight["boat"] else latest_end, busy)
+                if start is None:
+                    continue
+                # Nơi đầu tiên trong ngày chọn theo độ nổi tiếng, các nơi sau ưu tiên gần
+                score = sight["rank"] + jitter[sight["name"]] + (km * 1.5 if where_sights else 0)
+                options.append((score, sight["name"], sight, start, minutes))
+            if not options:
+                return False
+            sight, start, minutes = min(options)[2:]
+            add(sight, start, minutes=minutes)
+            used_points.append(sight["point"])
+            where_sights.append(sight["name"])
+            had_boat = had_boat or sight["boat"]
+            return True
+
+        where_sights = []
+        if clock <= 9 * 60:
+            meal("breakfast", clock, 9 * 60, 45)
+        for _ in range(per_half):
+            if clock < 11 * 60:
+                visit(min(12 * 60 + 45, day_end), 2 * PLAN_MEAL_PRICE, morning=True)
+        if clock <= 13 * 60 + 30:
+            meal("lunch", 11 * 60 + 15, 13 * 60 + 30, 60)
+        for _ in range(per_half):
+            if clock < 17 * 60:
+                clock = max(clock, 13 * 60 + 30)
+                visit(min(18 * 60, day_end), PLAN_MEAL_PRICE)
+        meal("dinner", 18 * 60, 20 * 60, 75)
+        if clock <= 20 * 60 + 30 and clock >= 18 * 60:
+            if not visit(min(21 * 60 + 45, day_end), 0, evening=True):
+                snacks = []
+                for food in foods:
+                    if not food["shops"]:
+                        continue
+                    shop = min(food["shops"], key=lambda s: distance_km(where, s["p"]))
+                    km = distance_km(where, shop["p"])
+                    if ("snack" in food["meals"] and food["name"] not in used_names and km <= 5
+                            and affordable(food["price"])):
+                        snacks.append((food["rank"] + km * 2 + jitter[food["name"]], food["name"], food, shop))
+                if snacks:
+                    food, shop = min(snacks)[2:]
+                    start = _free_start(clock + _plan_minutes(where, tuple(shop["p"])), 45, day_end, busy)
+                    if start is not None:
+                        add(food, start, shop, 45)
+        if left is not None:
+            left = max(0, left - spent)
+    return plan
+
+
+def plan_towns():
+    """Danh sách nơi để chọn, mỗi vị trí chỉ lấy một tên."""
+    by_point = {point: name for name, point in WEATHER_TOWNS.items()}
+    return {name: point for point, name in sorted(by_point.items(), key=lambda item: _norm(item[1]))}
+
+
+def plan_cost(activities):
+    return sum(int(a.get("price_per_person", 0) or 0) for a in activities)
+
+
+def _plan_key(day, activity):
+    return f"{day}_{activity['id']}"
+
+
+def remove_from_plan(trip_id, day, activity_id):
+    items = st.session_state.plans[trip_id]["days"][day]
+    items[:] = [a for a in items if a["id"] != activity_id]
+
+
+def discard_plan(trip_id):
+    st.session_state.get("plans", {}).pop(trip_id, None)
+
+
+def save_plan(data, trip, days):
+    """Chép lịch gợi ý vào chuyến đi, rồi mở trang tự thêm để xem lịch đầy đủ."""
+    draft = st.session_state.plans[trip["id"]]
+    fresh = {}
+    for day in days:
+        if day not in draft["days"]:
+            continue
+        fresh[day] = [a for a in trip["schedule"].get(day, []) if a.get("id") not in draft["replaces"]]
+        for activity in sorted(draft["days"][day], key=_pdf_minutes):
+            if has_conflict(fresh[day], activity["start_time"], activity["end_time"]):
+                st.session_state.plan_error = (
+                    f"Chưa lưu được: {activity['name']} ({activity['start_time']}, "
+                    f"{datetime.strptime(day, '%Y-%m-%d'):%d/%m}) trùng giờ với hoạt động khác. "
+                    "Hãy sửa giờ hoặc bỏ bớt.")
+                return
+            fresh[day].append(activity)
+    members = int(trip.get("members", 1) or 1)
+    for day, activities in fresh.items():
+        for activity in activities:
+            if activity.get("suggested"):
+                activity["total_cost"] = int(activity["price_per_person"]) * members
+        trip["schedule"][day] = activities
+    save_data(data)
+    discard_plan(trip["id"])
+    st.session_state.schedule_mode = SCHEDULE_MODES[0]
+    st.session_state.plan_saved = "✅ Đã lưu vào lịch trình. Xem ở mục Lịch trình chi tiết bên dưới."
+
+
+def edit_saved_plan(trip, days):
+    """Mở lại các hoạt động đã lưu từ phần gợi ý để sửa."""
+    saved = {day: [dict(a) for a in trip["schedule"].get(day, []) if a.get("suggested")] for day in days}
+    saved = {day: items for day, items in saved.items() if items}
+    st.session_state.setdefault("plans", {})[trip["id"]] = {
+        "days": saved, "replaces": {a["id"] for items in saved.values() for a in items},
+        "center": None, "limit": None}
+
+
+def _plan_swaps(candidates, activity, here, taken):
+    """Những nơi có thể đổi sang, gần nhất xếp trước."""
+    sights, foods = candidates
+    if activity.get("category") == "food":
+        hour = _pdf_minutes(activity)
+        kinds = ("breakfast",) if hour < 10 * 60 else ("lunch", "dinner", "breakfast") if hour < 16 * 60 \
+            else ("dinner", "lunch", "snack")
+        found = []
+        for food in foods:
+            if food["name"] in taken or not set(kinds) & set(food["meals"]):
+                continue
+            if not food["shops"]:
+                continue
+            shop = min(food["shops"], key=lambda s: distance_km(here, s["p"]))
+            found.append((distance_km(here, shop["p"]), food["name"], food, shop))
+    else:
+        found = [(distance_km(here, s["point"]), s["name"], s, None) for s in sights if s["name"] not in taken]
+    return [(km, item, shop) for km, _, item, shop in sorted(found, key=lambda f: f[:2])[:40]]
+
+
+def edit_plan_item(trip_id, day, activity, candidates, here, taken):
+    """Khung sửa một hoạt động trong lịch gợi ý."""
+    key = _plan_key(day, activity)
+    swaps = _plan_swaps(candidates, activity, here, taken) if here else []
+    pick = st.selectbox(
+        "Đổi sang nơi khác", [None] + list(range(len(swaps))), key=f"plan_swap_{key}",
+        format_func=lambda i: f"Giữ {activity['name']}" if i is None else
+        f"{swaps[i][1]['name']} (cách {km_text(swaps[i][0])})")
+    c1, c2 = st.columns(2)
+    with c1:
+        start = st.time_input("Bắt đầu", datetime.strptime(activity["start_time"], "%H:%M").time(),
+                              key=f"plan_start_{key}")
+    with c2:
+        end = st.time_input("Kết thúc", datetime.strptime(activity["end_time"], "%H:%M").time(),
+                            key=f"plan_end_{key}")
+    # Đổi nơi thì ô giá lấy giá gợi ý của nơi mới
+    name = activity["name"] if pick is None else swaps[pick][1]["name"]
+    price = st.number_input(
+        "Chi phí cho một người (VNĐ)", min_value=0, step=5000,
+        value=int(activity["price_per_person"] if pick is None else swaps[pick][1]["price"]),
+        key=f"plan_price_{key}_{name}")
+    if st.button("Xong", key=f"plan_apply_{key}", type="primary", use_container_width=True):
+        items = st.session_state.plans[trip_id]["days"][day]
+        s, e = start.strftime("%H:%M"), end.strftime("%H:%M")
+        if s >= e:
+            st.error("Giờ kết thúc phải sau giờ bắt đầu!")
+        elif has_conflict(items, s, e, exclude_id=activity["id"]):
+            st.error("Trùng thời gian với hoạt động khác!")
+        else:
+            changed = activity
+            if pick is not None:
+                _, choice, shop = swaps[pick]
+                changed = plan_activity(choice, 0, 0, shop)
+            changed.update(start_time=s, end_time=e, price_per_person=int(price))
+            items[items.index(activity)] = changed
+            st.rerun()
+
+
+def show_plan(data, trip, days):
+    """Hiện lịch gợi ý để xem, đổi, bỏ rồi lưu."""
+    draft = st.session_state.plans[trip["id"]]
+    planned = [day for day in days if day in draft["days"]]
+    members = int(trip.get("members", 1) or 1)
+    total = sum(plan_cost(draft["days"][day]) for day in planned) * members
+    count = sum(len(draft["days"][day]) for day in planned)
+
+    section_title("Lịch gợi ý")
+    boxes = [("Số ngày", len(planned)), ("Hoạt động", count),
+             (f"Chi phí cho {members} người", f"{total:,.0f} đ")]
+    if draft["limit"]:
+        boxes.append(("Tiền dự định", f"{draft['limit']:,.0f} đ"))
+    stats_strip(boxes)
+    if draft["limit"] and total > draft["limit"]:
+        st.warning(f"Lịch này vượt số tiền dự định {total - draft['limit']:,.0f} đ. "
+                   "Bạn có thể đổi hoặc bỏ bớt vài nơi.")
+    st.caption("Chi phí gồm ăn uống và vé, chưa gồm phòng nghỉ và đi lại. Giá và giờ mở cửa có thể đã đổi, "
+               "nên hỏi lại trước khi đi. Quán ăn lấy từ các trang du lịch và dữ liệu mở Overture Maps, chưa kiểm tra từng quán.")
+    if draft.get("few"):
+        st.info("Ứng dụng có ít nơi chơi quanh đây nên lịch còn nhiều giờ trống. "
+                "Bạn có thể lưu lịch này rồi thêm nơi khác ở phần Tự thêm hoạt động.")
+    if "plan_error" in st.session_state:
+        st.error(st.session_state.pop("plan_error"))
+
+    points = [activity_position(a) for items in draft["days"].values() for a in items]
+    center = draft["center"] or next((point for point in points if point), None)
+    modified = os.path.getmtime(POSITION_FILE) if os.path.exists(POSITION_FILE) else 0
+    candidates = plan_candidates(tuple(center), modified) if center else ([], [])
+    taken = {a["name"] for items in draft["days"].values() for a in items}
+    taken |= {a.get("name") for items in trip["schedule"].values() for a in items}
+    for day in planned:
+        items = draft["days"][day]
+        kept = [a for a in trip["schedule"].get(day, []) if a.get("id") not in draft["replaces"]]
+        ordered = sorted(items + kept, key=_pdf_minutes)
+        with st.expander(f"Ngày {days.index(day) + 1}, {datetime.strptime(day, '%Y-%m-%d'):%d/%m/%Y} "
+                         f"({plan_cost(ordered) * members:,.0f} đ)", expanded=True):
+            if not ordered:
+                st.info("Không còn hoạt động nào trong ngày này.")
+            here = center
+            for i, activity in enumerate(ordered):
+                mine = any(activity is a for a in items)
+                last = i == len(ordered) - 1
+                emoji, _, bg, _ = EXPLORE_CATS.get(activity.get("category", ""), ("📍", "", "#DDEFEA", ""))
+                place = activity_address(activity) or str(activity.get("location", ""))
+                place = html.escape(place) + " " + _map_link(
+                    "Xem bản đồ", activity.get("venue") or activity["name"],
+                    activity.get("address") or str(activity.get("location", ""))) if place else "Quán gần chỗ chơi"
+                price = plan_cost([activity])
+                price = f"{price:,.0f} đ một người" if price else "Miễn phí hoặc chưa rõ giá"
+                note = "" if mine else "Đã có sẵn trong lịch của bạn"
+                note = note or str(activity.get("note", ""))
+                note = f'<div class="activity-note">{html.escape(note)}</div>' if note else ""
+                left_col, right_col = st.columns([4, 1])
+                with left_col:
+                    show_html(f"""
+                    <div class="stop{' last' if last else ''}">
+                        <div class="when">{html.escape(_pdf_start(activity))}<small>{html.escape(str(activity.get('end_time', '')))}</small></div>
+                        <div class="pin" style="background:{bg}">{emoji}</div>
+                        <div class="what">
+                            <div class="activity-name">{html.escape(str(activity.get('name', '')))}</div>
+                            <div class="activity-info">{place}</div>
+                            <div class="activity-info">{price}</div>
+                            {note}
+                            {travel_html(activity, ordered[i + 1]) if not last else ""}
+                        </div>
+                    </div>
+                    """)
+                here = activity_position(activity) or here
+                if mine:
+                    with right_col:
+                        with st.popover("✏️ Sửa", use_container_width=True):
+                            edit_plan_item(trip["id"], day, activity, candidates, here, taken)
+                        st.button("🗑️ Bỏ", key=f"plan_drop_{_plan_key(day, activity)}",
+                                  use_container_width=True, on_click=remove_from_plan,
+                                  args=(trip["id"], day, activity["id"]))
+
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        st.button("💾 Lưu vào lịch trình", type="primary", use_container_width=True, key="plan_save",
+                  on_click=save_plan, args=(data, trip, days))
+    with c2:
+        st.button("Hủy", use_container_width=True, key="plan_cancel",
+                  on_click=discard_plan, args=(trip["id"],))
+
+
+def page_suggest(data, trip, days):
+    """Phần gợi ý sẵn lịch trình trong trang Lập lịch trình."""
+    trip_id = trip["id"]
+    members = int(trip.get("members", 1) or 1)
+    section_title("Gợi ý sẵn lịch trình")
+
+    if any(a.get("suggested") for day in days for a in trip["schedule"][day]) \
+            and trip_id not in st.session_state.get("plans", {}):
+        st.button("✏️ Sửa lịch gợi ý đã lưu", key="plan_edit_saved", on_click=edit_saved_plan, args=(trip, days))
+
+    towns = plan_towns()
+    found = find_town(trip.get("destination", ""))
+    if found:
+        same = next((name for name, point in towns.items() if point == found[1]), None)
+        if not same:
+            towns = {found[0]: found[1], **towns}
+        found = same or found[0]
+    names = list(towns)
+    planned = trip_planned_cost(trip)
+    budget = float(trip.get("budget", 0) or 0)
+    empty_days = [day for day in days if not trip["schedule"][day]]
+
+    with st.container(border=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            town = st.selectbox("📍 Đi chơi ở đâu", names, index=names.index(found) if found else None,
+                                placeholder="Chọn nơi đến", key=f"plan_town_{trip_id}")
+        with c2:
+            pace = st.selectbox("🚶 Đi kiểu nào", list(PLAN_PACES), key=f"plan_pace_{trip_id}",
+                                help="Vừa phải: khoảng 2 nơi mỗi buổi. Thong thả: 1 nơi mỗi buổi.")
+        chosen = st.multiselect(
+            "📅 Ngày cần gợi ý", days, default=empty_days or days, key=f"plan_days_{trip_id}_{len(days)}_{days[0]}",
+            format_func=lambda d: f"Ngày {days.index(d) + 1}, {datetime.strptime(d, '%Y-%m-%d'):%d/%m}",
+            help="Đi nhiều nơi thì gợi ý từng nơi một: chọn nơi đến và những ngày ở đó. "
+                 "Hoạt động bạn đã thêm vẫn được giữ.")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            limit = st.number_input(
+                f"💵 Tiền ăn và chơi cho {members} người", min_value=0, step=100_000,
+                value=int(max(0, budget - planned) / 2 // 100_000 * 100_000), key=f"plan_limit_{trip_id}",
+                help="Đã điền một nửa ngân sách còn lại, nửa kia để dành cho phòng nghỉ và đi lại. "
+                     "Để 0 nếu không giới hạn.")
+        with c2:
+            first = st.time_input("Ngày đầu bắt đầu lúc", datetime.strptime("07:30", "%H:%M").time(),
+                                  key=f"plan_first_{trip_id}")
+        with c3:
+            final = st.time_input("Ngày cuối kết thúc lúc", datetime.strptime("21:30", "%H:%M").time(),
+                                  key=f"plan_final_{trip_id}")
+        has_plan = trip_id in st.session_state.get("plans", {})
+        if st.button("🔄 Gợi ý cách khác" if has_plan else "✨ Gợi ý lịch trình", type="primary",
+                     use_container_width=True, key="plan_make"):
+            if not town:
+                st.warning("Hãy chọn nơi đến trước.")
+            elif not chosen:
+                st.warning("Hãy chọn ít nhất một ngày.")
+            else:
+                chosen = sorted(chosen)
+                turn = st.session_state.get("plan_turn", -1) + 1 if has_plan else 0
+                st.session_state.plan_turn = turn
+                used = {a.get("name") for items in trip["schedule"].values() for a in items}
+                made = make_plan(
+                    towns[town], chosen, trip["schedule"], limit / members if limit else None,
+                    PLAN_PACES[pace], first.hour * 60 + first.minute, final.hour * 60 + final.minute,
+                    days, used, turn)
+                visits = sum(a["category"] != "food" for items in made.values() for a in items)
+                if visits:
+                    st.session_state.setdefault("plans", {})[trip_id] = {
+                        "days": made, "replaces": set(), "center": towns[town], "limit": limit,
+                        "few": visits < len(chosen) * PLAN_PACES[pace]}
+                    st.rerun()
+                else:
+                    st.warning("Chưa xếp được: ứng dụng có quá ít nơi chơi quanh đây, hoặc những ngày đã chọn "
+                               "không còn giờ trống. Bạn thử nơi khác, ngày khác, hoặc dùng phần Tự thêm hoạt động.")
+
+    if trip_id in st.session_state.get("plans", {}):
+        show_plan(data, trip, days)
+    else:
+        st.info("Bấm nút trên, ứng dụng sẽ xếp sẵn chỗ chơi, chỗ ăn và giờ giấc cho từng ngày. "
+                "Bạn xem, đổi hoặc bỏ chỗ nào không thích rồi mới lưu.")
+
+
+SCHEDULE_MODES = ["✍️ Tự thêm hoạt động", "✨ Gợi ý sẵn lịch trình"]
+
 
 def page_schedule(data):
-
-    st.markdown(SCHEDULE_CSS, unsafe_allow_html=True)
-
     # ==================== HERO ====================
-    st.markdown("""
-    <div class="schedule-hero">
-        <p>PLAN YOUR JOURNEY</p>
-        <h1>📅 Lập lịch trình</h1>
-        <p>Sắp xếp hoạt động, thời gian và địa điểm cho từng ngày trong chuyến đi.</p>
-    </div>
-    """, unsafe_allow_html=True)
+    hero("bien", "Lập lịch trình",
+         "Sắp xếp hoạt động, thời gian và địa điểm cho từng ngày.")
 
     if not data.get("trips"):
         st.info("Chưa có chuyến đi. Vui lòng tạo chuyến đi trước.")
         return
 
     # ==================== CHỌN CHUYẾN ĐI ====================
-    trip_names = [
-        f"{t['name']} ({t['destination']})"
+    trip_names = {
+        t["id"]: f"{t['name']} ({t['destination']})"
         for t in data["trips"]
-    ]
+    }
 
-    idx = st.selectbox(
+    # Chọn theo mã chuyến đi để các nút "Xem lịch trình" mở đúng chuyến
+    trip_id = st.selectbox(
         "✈️ Chọn chuyến đi",
-        range(len(trip_names)),
-        format_func=lambda i: trip_names[i],
+        list(trip_names),
+        format_func=trip_names.get,
         key="schedule_trip_select"
     )
 
+    idx = list(trip_names).index(trip_id)
     trip = data["trips"][idx]
     days = get_trip_days(trip)
 
@@ -2906,40 +4476,35 @@ def page_schedule(data):
     )
 
     stats = [
-        ("📅 Tổng số ngày", total_days),
-        ("📍 Tổng hoạt động", total_activities),
-        ("✅ Ngày đã lên lịch", planned_days),
+        ("Số ngày", total_days),
+        ("Hoạt động", total_activities),
+        ("Ngày đã lên lịch", f"{planned_days}/{total_days}"),
     ]
 
-    for col, (label, value) in zip(st.columns(3), stats):
-        with col:
-            st.markdown(f"""
-            <div class="schedule-stat">
-                <div class="schedule-stat-label">{label}</div>
-                <div class="schedule-stat-number">{value}</div>
-            </div>
-            """, unsafe_allow_html=True)
+    stats_strip(stats)
 
-    
+    # ==================== CHỌN CÁCH LÊN LỊCH ====================
+    mode = st.radio("Bạn muốn lên lịch cách nào?", SCHEDULE_MODES, horizontal=True, key="schedule_mode")
+    if mode == SCHEDULE_MODES[1]:
+        page_suggest(data, trip, days)
+        return
+    # Đang sửa lịch đã lưu mà quay về đây thì bỏ bản sửa dở, để không ghi đè thay đổi mới
+    if st.session_state.get("plans", {}).get(trip_id, {}).get("replaces"):
+        discard_plan(trip_id)
+    if "plan_saved" in st.session_state:
+        st.success(st.session_state.pop("plan_saved"))
+
+    # ==================== THỜI TIẾT ====================
+    section_title("Thời tiết những ngày đi")
+    weather = show_weather(trip, days)
+
     # ==================== TỔNG HỢP CHI PHÍ ====================
-    st.markdown(
-        '<div class="schedule-section">💰 Quản lý chi phí chuyến đi</div>',
-        unsafe_allow_html=True
-    )
+    section_title("Quản lý chi phí chuyến đi")
 
     budget = float(trip.get("budget", 0) or 0)
     members = int(trip.get("members", 1) or 1)
 
-    expense_categories = {
-        "attractions": "🏛️ Tham quan",
-        "food": "🍜 Ăn uống",
-        "entertainment": "🎢 Vui chơi",
-        "resorts": "🏨 Nghỉ dưỡng"
-    }
-
-    expense_totals = {
-        cat: 0 for cat in expense_categories
-    }
+    expense_totals = {cat: 0 for cat in EXPLORE_CATS}
 
     total_expense = 0
 
@@ -2963,39 +4528,21 @@ def page_schedule(data):
     remaining = budget - total_expense
 
     # ==================== THÔNG TIN CHI PHÍ ====================
-    st.markdown(f"👥 **Số thành viên:** {members} người")
-
-    c1, c2, c3 = st.columns(3)
-
-    with c1:
-        st.metric(
-            "💰 Ngân sách ban đầu",
-            f"{budget:,.0f} đ"
-        )
-
-    with c2:
-        st.metric(
-            "💸 Tổng chi phí dự kiến",
-            f"{total_expense:,.0f} đ"
-        )
-
-    with c3:
-        st.metric(
-            "💵 Ngân sách còn lại",
-            f"{remaining:,.0f} đ"
-        )
+    stats_strip([
+        ("Thành viên", f"{members} người"),
+        ("Ngân sách ban đầu", f"{budget:,.0f} đ"),
+        ("Chi phí dự kiến", f"{total_expense:,.0f} đ"),
+        ("Còn lại", f"{remaining:,.0f} đ"),
+    ])
 
     # ==================== CHI TIẾT TỪNG LOẠI ====================
-    st.markdown("### 📊 Chi tiết các khoản chi")
-
-    for cat, label in expense_categories.items():
-        st.write(
-            f"**{label}:** {expense_totals[cat]:,.0f} VNĐ"
-        )
+    show_html('<div class="cost">' + "".join(
+        f'<div><div class="pemoji" style="background:{EXPLORE_CATS[cat][2]}">'
+        f'{EXPLORE_CATS[cat][0]}</div><div><small>{EXPLORE_CATS[cat][1]}</small>'
+        f'<b>{expense_totals[cat]:,.0f} đ</b></div></div>'
+        for cat in expense_totals) + "</div>")
 
     # ==================== SO SÁNH NGÂN SÁCH ====================
-    st.markdown("### 📈 Tình hình ngân sách")
-
     if budget > 0:
 
         progress = min(total_expense / budget, 1.0)
@@ -3019,14 +4566,8 @@ def page_schedule(data):
     else:
         st.warning("Chuyến đi chưa có ngân sách.")
 
-    st.markdown("---")
-
-
     # ==================== XUẤT FILE PDF ====================
-    st.markdown(
-        '<div class="schedule-section">📄 Xuất lịch trình</div>',
-        unsafe_allow_html=True
-    )
+    section_title("Xuất lịch trình")
 
     try:
         pdf_file = create_schedule_pdf(trip, days)
@@ -3043,19 +4584,18 @@ def page_schedule(data):
     except Exception as e:
         st.error(f"Không thể tạo file PDF: {e}")
     # ==================== THÊM HOẠT ĐỘNG ====================
-    st.markdown(
-        '<div class="schedule-section">➕ Thêm hoạt động mới</div>',
-        unsafe_allow_html=True
-    )
+    section_title("Thêm hoạt động mới")
 
     selected_day = st.selectbox(
         "📅 Chọn ngày",
         days,
-        format_func=lambda d: f"Ngày {days.index(d) + 1}: {d}",
+        format_func=lambda d: (
+            f"Ngày {days.index(d) + 1}, "
+            f"{datetime.strptime(d, '%Y-%m-%d'):%d/%m/%Y}"),
         key=f"schedule_day_{idx}"
     )
 
-    with st.container(border=True):
+    with st.container():
         with st.form("add_activity_form"):
             c1, c2 = st.columns(2)
 
@@ -3071,12 +4611,22 @@ def page_schedule(data):
                 )
 
             with c2:
-                activity_time = st.time_input(
-                    "Thời gian",
-                    value=datetime.strptime(
-                        "08:00", "%H:%M"
-                    ).time()
+                activity_start = st.time_input(
+                    "Bắt đầu",
+                    value=datetime.strptime("08:00", "%H:%M").time()
                 )
+
+                activity_end = st.time_input(
+                    "Kết thúc",
+                    value=datetime.strptime("09:00", "%H:%M").time()
+                )
+
+            activity_position_text = st.text_input(
+                "Vị trí trên bản đồ (không bắt buộc)",
+                placeholder="VD: 21.0287, 105.8523",
+                help="Trong Google Maps, bấm chuột phải vào địa điểm rồi bấm vào "
+                     "dòng tọa độ để chép, sau đó dán vào đây."
+            )
 
             activity_note = st.text_area(
                 "Ghi chú",
@@ -3090,73 +4640,104 @@ def page_schedule(data):
             )
 
             if submitted:
-                if activity_name.strip():
-                    trip["schedule"][selected_day].append({
+                start = activity_start.strftime("%H:%M")
+                end = activity_end.strftime("%H:%M")
+                position = parse_position(activity_position_text)
+
+                if not activity_name.strip():
+                    st.warning("Vui lòng nhập tên hoạt động.")
+                elif time_to_min(start) >= time_to_min(end):
+                    st.error("Giờ kết thúc phải sau giờ bắt đầu!")
+                elif has_conflict(trip["schedule"][selected_day], start, end):
+                    st.error("⚠️ Trùng thời gian với hoạt động khác!")
+                elif activity_position_text.strip() and not position:
+                    st.error("Chưa đọc được vị trí. Hãy dán tọa độ dạng 21.0287, 105.8523.")
+                else:
+                    activity = {
+                        "id": str(uuid.uuid4()),
                         "name": activity_name.strip(),
                         "location": activity_location.strip(),
-                        "time": activity_time.strftime("%H:%M"),
+                        "start_time": start,
+                        "end_time": end,
                         "note": activity_note.strip()
-                    })
+                    }
+                    if position:
+                        activity["lat"], activity["lon"] = position
+                    trip["schedule"][selected_day].append(activity)
 
                     save_data(data)
-                    st.success("Đã thêm hoạt động vào lịch trình!")
                     st.rerun()
-                else:
-                    st.warning("Vui lòng nhập tên hoạt động.")
+
+    # ==================== BẢN ĐỒ ====================
+    section_title("Bản đồ chuyến đi")
+    show_trip_map(trip, days, trip_id)
 
     # ==================== LỊCH TRÌNH CHI TIẾT ====================
-    st.markdown(
-        '<div class="schedule-section">📋 Lịch trình chi tiết</div>',
-        unsafe_allow_html=True
-    )
+    section_title("Lịch trình chi tiết")
 
     for day_index, day in enumerate(days):
         activities = trip["schedule"][day]
 
         with st.expander(
-            f"📅 Ngày {day_index + 1}: {day} "
+            f"Ngày {day_index + 1}, "
+            f"{datetime.strptime(day, '%Y-%m-%d'):%d/%m/%Y} "
             f"({len(activities)} hoạt động)",
             expanded=True
         ):
+
+            forecast = weather_line(weather, day)
+            if forecast:
+                show_html(forecast)
 
             if not activities:
                 st.info("Chưa có hoạt động nào trong ngày này.")
                 continue
 
-            for i, activity in enumerate(activities):
+            # Xếp theo giờ để thấy đúng thứ tự đi trong ngày
+            ordered = sorted(activities, key=_pdf_minutes)
+
+            for i, activity in enumerate(ordered):
 
                 col1, col2 = st.columns([5, 1])
 
                 with col1:
-                    time_display = activity.get(
-                        "time",
-                        activity.get("start_time", "")
-                    )
-
-                    if activity.get("end_time"):
-                        time_display += " - " + activity["end_time"]
+                    start = html.escape(str(
+                        activity.get("time", activity.get("start_time", ""))
+                    ))
+                    end = html.escape(str(activity.get("end_time", "")))
+                    emoji, _, bg, _ = EXPLORE_CATS.get(
+                        activity.get("category", ""), ("📍", "", "#DDEFEA", ""))
+                    last = " last" if i == len(ordered) - 1 else ""
 
                     name = html.escape(
                         str(activity.get("name", "Hoạt động"))
                     )
+                    address = activity_address(activity)
                     location = html.escape(
-                        str(activity.get("location", ""))
+                        address or str(activity.get("location", ""))
                     )
+                    if location:
+                        search = [activity.get("venue") or str(activity.get("name", "")),
+                                  activity.get("address") or str(activity.get("location", ""))]
+                        location += " " + _map_link("Xem bản đồ", *search)
                     note = html.escape(
                         str(activity.get("note", ""))
                     )
 
-                    st.markdown(f"""
-                    <div class="activity-card">
-                        <div class="activity-name">
-                            🕒 {html.escape(str(time_display))} — {name}
+                    end_html = f"<small>{end}</small>" if end else ""
+                    note_html = f'<div class="activity-note">{note}</div>' if note else ""
+                    show_html(f"""
+                    <div class="stop{last}">
+                        <div class="when">{start}{end_html}</div>
+                        <div class="pin" style="background:{bg}">{emoji}</div>
+                        <div class="what">
+                            <div class="activity-name">{name}</div>
+                            <div class="activity-info">{location if location else "Chưa có địa điểm"}</div>
+                            {note_html}
+                            {travel_html(activity, ordered[i + 1]) if not last else ""}
                         </div>
-                        <div class="activity-info">
-                            📍 {location if location else "Chưa có địa điểm"}
-                        </div>
-                        {f'<div class="activity-note">📝 {note}</div>' if note else ''}
                     </div>
-                    """, unsafe_allow_html=True)
+                    """)
 
                 with col2:
                     if st.button(
@@ -3164,9 +4745,44 @@ def page_schedule(data):
     key=f"delete_{idx}_{day}_{i}",
     type="primary"
 ):
-                        activities.pop(i)
+                        activities.remove(activity)
                         save_data(data)
                         st.rerun()
+
+                    with st.popover("📍 Vị trí", help="Chọn quán hoặc sửa vị trí trên bản đồ"):
+                        place_key = f"{trip_id}_{day}_{activity.get('id', i)}"
+                        shops = place_info(str(activity.get("name", "")),
+                                           str(activity.get("location", ""))).get("e", [])
+                        if shops:
+                            shop = st.selectbox("Quán gợi ý", shops, format_func=shop_text,
+                                                key=f"shop_{place_key}")
+                            if st.button("Chọn quán này", key=f"save_shop_{place_key}"):
+                                set_shop(activity, shop)
+                                save_data(data)
+                                st.rerun()
+                        typed = st.text_input(
+                            "Dán tọa độ từ Google Maps",
+                            placeholder="21.0287, 105.8523",
+                            key=f"position_{place_key}"
+                        )
+                        typed_address = st.text_input(
+                            "Địa chỉ (không bắt buộc)",
+                            placeholder="VD: 24 Lê Văn Hưu, Hà Nội",
+                            key=f"address_{place_key}"
+                        )
+                        if st.button("Lưu vị trí", key=f"save_position_{place_key}"):
+                            position = parse_position(typed)
+                            if position:
+                                activity["lat"], activity["lon"] = position
+                                activity.pop("venue", None)
+                                activity["address"] = typed_address.strip()
+                                save_data(data)
+                                st.rerun()
+                            else:
+                                st.error("Chưa đọc được tọa độ này.")
+
+            if len(ordered) > 1:
+                st.link_button("🧭 Mở đường đi cả ngày trên Google Maps", maps_directions(ordered))
 
 
 
@@ -3176,8 +4792,11 @@ def page_schedule(data):
 data = load_data()
 
 # Giao diện điều hướng
-st.sidebar.title("✈️ Travel Planner")
-st.sidebar.markdown("---")
+st.markdown(APP_CSS + scene_css(), unsafe_allow_html=True)
+st.sidebar.markdown(
+    '<div class="brand">Travel <span>Planner</span></div>'
+    '<div class="brand-sub">Sổ tay du lịch Việt Nam</div>',
+    unsafe_allow_html=True)
 
 page = st.sidebar.radio(
     "MENU",
