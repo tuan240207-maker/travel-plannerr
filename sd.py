@@ -14,7 +14,11 @@ from xml.sax.saxutils import escape as xml_escape
 import altair as alt
 import hashlib
 import hmac
+import importlib.util
 import secrets
+import subprocess
+import tempfile
+import threading
 import unicodedata
 import zipfile
 import html
@@ -30,10 +34,11 @@ import requests
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from datetime import datetime, date, timedelta
 from io import BytesIO
 from urllib.parse import urlencode
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 # PDF
 try:
@@ -5519,6 +5524,268 @@ def stamp_uri(province, day=""):
     return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
 
 
+# ==================== VIDEO KỶ NIỆM ====================
+VIDEO_FPS = 24
+VIDEO_FADE = 14          # số khung hình để ảnh này chuyển sang ảnh kia
+VIDEO_MAX_PHOTOS = 40
+VIDEO_SHAPES = {"Ngang, để xem trên máy tính": (1280, 720), "Dọc, để đăng TikTok hoặc Reels": (720, 1280)}
+VIDEO_MUSIC = {"mp3": "mp3", "wav": "wav", "m4a": "mov"}  # đuôi tệp nhạc: cách đọc
+
+
+@st.cache_resource
+def _video_slot():
+    """Web miễn phí yếu, nên mỗi lúc chỉ tạo một video."""
+    return threading.Semaphore(1)
+
+
+def _video_font(size, bold=False):
+    return ImageFont.truetype(pdfmetrics.getFont(_pdf_fonts()[int(bold)]).face.filename, size)
+
+
+def _video_words(text):
+    """Bỏ biểu tượng cảm xúc vì font chữ không vẽ được."""
+    kept = "".join(c for c in str(text) if ord(c) < 0x2190 or unicodedata.category(c)[0] == "L")
+    return " ".join(kept.split())
+
+
+def _wrap(text, font, width, lines):
+    """Chia chữ thành nhiều dòng cho vừa khung; dài quá thì cắt bớt."""
+    out, words = [], _video_words(text).split()
+    while words and len(out) < lines:
+        line = words.pop(0)
+        while words and font.getlength(f"{line} {words[0]}") <= width:
+            line += f" {words.pop(0)}"
+        while font.getlength(line) > width:
+            line = line[:-1]
+        out.append(line)
+    if words:
+        last = out[-1]
+        while last and font.getlength(last + "...") > width:
+            last = last[:-1]
+        out[-1] = last.rstrip() + "..."
+    return out
+
+
+def _photo_frame(raw, size):
+    """Đặt trọn ảnh vào khung, chỗ thừa phủ bằng chính ảnh đó làm mờ."""
+    with Image.open(BytesIO(raw)) as opened:
+        photo = opened.convert("RGB")
+    small = (size[0] // 8, size[1] // 8)
+    back = ImageOps.fit(photo, small).filter(ImageFilter.GaussianBlur(5)).resize(size, Image.Resampling.BICUBIC)
+    back = back.point(lambda v: int(v * .55))
+    # Ảnh gần đúng tỉ lệ khung thì cho phủ kín, lệch nhiều thì giữ nguyên cả ảnh
+    ratio = (photo.width / photo.height) / (size[0] / size[1])
+    if .8 < ratio < 1.25:
+        return ImageOps.fit(photo, size, Image.Resampling.LANCZOS)
+    front = ImageOps.contain(photo, size, Image.Resampling.LANCZOS)
+    back.paste(front, ((size[0] - front.width) // 2, (size[1] - front.height) // 2))
+    return back
+
+
+def _caption_layer(size, title, note):
+    """Lớp chữ trong suốt ở cạnh dưới ảnh."""
+    layer = Image.new("RGBA", size, (0, 0, 0, 0))
+    unit, edge = min(size), round(min(size) * .06)
+    big, small = _video_font(round(unit * .05), True), _video_font(round(unit * .034))
+    rows = [(line, big, (255, 255, 255, 255)) for line in _wrap(title, big, size[0] - 2 * edge, 2)]
+    rows += [(line, small, (241, 247, 244, 255)) for line in _wrap(note, small, size[0] - 2 * edge, 3)]
+    if not rows:
+        return layer
+    tall = sum(font.size * 1.4 for _, font, _ in rows)
+    top = size[1] - edge - tall
+    start = max(0, int(top - edge * 1.6))
+    shade = Image.linear_gradient("L").resize((size[0], size[1] - start)).point(lambda v: int(v * .82))
+    dark = Image.new("RGBA", shade.size, (10, 38, 42, 255))
+    dark.putalpha(shade)
+    layer.paste(dark, (0, start))
+    pen = ImageDraw.Draw(layer)
+    for line, font, color in rows:
+        pen.text((edge, top), line, font=font, fill=color)
+        top += font.size * 1.4
+    return layer
+
+
+def _title_card(size, title, note, stamps):
+    """Trang mở đầu và kết thúc: bản đồ Việt Nam với các tỉnh đã đến sáng màu."""
+    card = Image.new("RGB", (size[0] * 2, size[1] * 2), "#12383D")  # vẽ gấp đôi rồi thu nhỏ cho mịn
+    pen, tall = ImageDraw.Draw(card), size[1] > size[0]
+    shapes = _read_map(os.path.getmtime(MAP_FILE)) if os.path.exists(MAP_FILE) else None
+    if shapes:
+        points = [p for area in shapes["provinces"] for part in area["coordinates"] for p in part[0]]
+        points += [i["at"] for i in shapes["islands"]]
+        west, east = min(p[0] for p in points), max(p[0] for p in points)
+        south, north = min(p[1] for p in points), max(p[1] for p in points)
+        height = card.height * (.5 if tall else .84)
+        scale = height / (north - south)
+        left = (card.width - (east - west) * scale) / 2 if tall else card.width * .97 - (east - west) * scale
+        top = card.height * (.42 if tall else .08)
+        spot = lambda p: (left + (p[0] - west) * scale, top + (north - p[1]) * scale)
+        color = lambda name: "#F2B33D" if name in stamps else "#2C5A5F"
+        for area in shapes["provinces"]:
+            for part in area["coordinates"]:
+                pen.polygon([spot(p) for p in part[0]], fill=color(area["name"]), outline="#12383D", width=2)
+        for island in shapes["islands"]:
+            x, y = spot(island["at"])
+            pen.ellipse((x - 5, y - 5, x + 5, y + 5), fill=color(island["name"]))
+    unit = min(size) * 2
+    big, small = _video_font(round(unit * .085), True), _video_font(round(unit * .04))
+    width = card.width * (.86 if tall else .5)
+    rows = [(line, big, "#FFFFFF") for line in _wrap(title, big, width, 3)]
+    rows += [(line, small, "#F2B33D") for line in _wrap(note, small, width, 3)]
+    y = card.height * .12 if tall else (card.height - sum(f.size * 1.35 for _, f, _ in rows)) / 2
+    for line, font, fill in rows:
+        x = (card.width - font.getlength(line)) / 2 if tall else card.width * .06
+        pen.text((x, y), line, font=font, fill=fill)
+        y += font.size * 1.35
+    return card.resize(size, Image.Resampling.LANCZOS)
+
+
+def _video_frames(slides, size, hold):
+    """Từng khung hình của video. Mỗi slide là (hàm tạo ảnh, lớp chữ hoặc None); ảnh có chữ thì phóng to dần."""
+    count, before = hold + VIDEO_FADE, None
+    for number, (draw, words) in enumerate(slides):
+        picture, frames = draw(), []
+        for step in range(count):
+            if words is None:
+                frame = picture
+            else:
+                part = step / (count - 1)
+                zoom = 1 + .07 * (part if number % 2 else 1 - part)
+                dx, dy = size[0] * (1 - 1 / zoom) / 2, size[1] * (1 - 1 / zoom) / 2
+                frame = picture.resize(size, Image.Resampling.BILINEAR, box=(dx, dy, size[0] - dx, size[1] - dy))
+                frame.paste(words, (0, 0), words)
+            if before and step < VIDEO_FADE:
+                frame = Image.blend(before[step], frame, (step + 1) / (VIDEO_FADE + 1))
+            if step >= hold and number < len(slides) - 1:
+                frames.append(frame)  # giữ lại để hòa vào slide sau
+            else:
+                yield frame
+        before = frames
+
+
+def make_video(slides, size, seconds, music=None, progress=None):
+    """Ghép các slide thành video MP4; music là (nội dung, đuôi tệp). Trả về nội dung video."""
+    import imageio_ffmpeg
+    hold = round(seconds * VIDEO_FPS)
+    total = len(slides) * hold + VIDEO_FADE
+    with tempfile.TemporaryDirectory() as folder:
+        target, log_path = os.path.join(folder, "video.mp4"), os.path.join(folder, "log.txt")
+        command = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                   "-s", f"{size[0]}x{size[1]}", "-r", str(VIDEO_FPS), "-i", "pipe:0"]
+        if music:
+            sound = os.path.join(folder, "nhac")
+            with open(sound, "wb") as f:
+                f.write(music[0])
+            # Chỉ đọc đúng loại nhạc đã cho phép và chỉ đọc tệp trên máy
+            command += ["-stream_loop", "-1", "-protocol_whitelist", "file", "-f", VIDEO_MUSIC[music[1]], "-i", sound,
+                        "-map", "0:v", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k",
+                        "-af", f"afade=t=out:st={max(0, total / VIDEO_FPS - 2.5):.2f}:d=2.5"]
+        command += ["-t", f"{total / VIDEO_FPS:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-threads", "2", "-movflags", "+faststart", target]
+        with open(log_path, "wb") as log:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                for number, frame in enumerate(_video_frames(slides, size, hold), start=1):
+                    process.stdin.write(frame.tobytes())
+                    if progress and number % 12 == 0:
+                        progress(min(1.0, number / total))
+                process.stdin.close()
+                process.wait(timeout=180)
+            except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        if process.returncode or not os.path.exists(target):
+            with open(log_path, "r", encoding="utf-8", errors="replace") as log:
+                print("Lỗi ghép video:", log.read()[-500:])
+            raise RuntimeError("Tệp nhạc không đọc được, bạn thử tệp khác nhé." if music
+                               else "Chưa ghép được video, bạn thử lại nhé.")
+        with open(target, "rb") as f:
+            return f.read()
+
+
+def memory_slides(memories, stamps, size, title):
+    """Mở đầu, từng ảnh theo ngày, rồi trang kết."""
+    days = [m["date"] for m in memories]
+    span = " - ".join(dict.fromkeys(f"{date.fromisoformat(d):%d/%m/%Y}" for d in (min(days), max(days))))
+    slides = [(lambda: _title_card(size, title, span, {m["province"] for m in memories}), None)]
+    left = VIDEO_MAX_PHOTOS
+    for memory in memories:
+        where = ", ".join(x for x in (memory.get("place"), memory["province"]) if x)
+        note = f"{date.fromisoformat(memory['date']):%d/%m/%Y}"
+        for number, photo_id in enumerate(memory.get("photos", [])[:left]):
+            raw = read_photo(photo_id)
+            if raw:
+                text = f"{note}. {memory['text']}" if memory.get("text") and not number else note
+                slides.append((partial(_photo_frame, raw, size), _caption_layer(size, where, text)))
+                left -= 1
+    count = len(slides) - 1
+    slides.append((lambda: _title_card(size, f"Đã đến {len(stamps)}/{len(DESTINATIONS)} tỉnh, thành",
+                                       "Hộ chiếu Việt Nam", set(stamps)), None))
+    return slides, count
+
+
+def show_video_maker(memories, stamps):
+    section_title("Video kỷ niệm")
+    with_photos = [m for m in memories if m.get("photos")]
+    if not with_photos:
+        st.info("Khi có kỷ niệm kèm ảnh, bạn ghép được ảnh thành video ở đây.")
+        return
+    if importlib.util.find_spec("imageio_ffmpeg") is None:
+        st.info("Máy này chưa có phần tạo video. Bạn mở cửa sổ lệnh, chạy dòng dưới đây một lần, rồi mở lại ứng dụng.")
+        st.code("python -m pip install imageio-ffmpeg", language=None)
+        return
+
+    groups = {"Tất cả kỷ niệm": with_photos}
+    for memory in with_photos:
+        if memory.get("trip"):
+            groups.setdefault(f"Chuyến đi: {memory['trip']}", []).append(memory)
+    for memory in with_photos:
+        groups.setdefault(f"Tỉnh, thành: {memory['province']}", []).append(memory)
+    with st.container(border=True, key="memory_card_video"):
+        c1, c2 = st.columns(2)
+        group = c1.selectbox("Lấy ảnh từ", list(groups), key="video_group")
+        shape = c2.selectbox("Kiểu video", list(VIDEO_SHAPES), key="video_shape")
+        title = c1.text_input("Tên video", value="Những nơi mình đã qua", max_chars=60, key="video_title")
+        seconds = c2.slider("Mỗi ảnh hiện mấy giây", 2.0, 6.0, 3.0, .5, key="video_seconds")
+        music = st.file_uploader("Nhạc nền (không bắt buộc, loại MP3, M4A hoặc WAV)", type=list(VIDEO_MUSIC), key="video_music")
+        st.caption("Nhạc có bản quyền có thể bị TikTok, Facebook hoặc YouTube tắt tiếng khi bạn đăng lên.")
+        chosen = sorted(groups.get(group, with_photos), key=lambda m: (m["date"], m.get("created", "")))
+        photos = sum(len(m["photos"]) for m in chosen)
+        if photos > VIDEO_MAX_PHOTOS:
+            st.caption(f"Có {photos} ảnh, video sẽ lấy {VIDEO_MAX_PHOTOS} ảnh đầu tiên theo ngày.")
+        if st.button("🎬 Tạo video", type="primary", key="video_make"):
+            st.session_state.pop("video", None)
+            slot = _video_slot()
+            if not slot.acquire(blocking=False):
+                st.warning("Đang có một video khác được tạo. Bạn đợi một chút rồi bấm lại nhé.")
+            else:
+                try:
+                    bar = st.progress(0.0, "Đang ghép ảnh thành video...")
+                    slides, count = memory_slides(chosen, stamps, VIDEO_SHAPES[shape], title.strip() or "Kỷ niệm")
+                    if not count:
+                        st.error("Chưa mở được ảnh nào, bạn thử lại sau ít phút nhé.")
+                    else:
+                        st.session_state["video"] = make_video(
+                            slides, VIDEO_SHAPES[shape], seconds,
+                            (music.getvalue(), music.name.rsplit(".", 1)[-1].lower()) if music else None,
+                            lambda part: bar.progress(part, f"Đang ghép ảnh thành video... {part * 100:.0f}%"))
+                    bar.empty()
+                except (RuntimeError, OSError) as error:
+                    bar.empty()
+                    st.error(str(error))
+                finally:
+                    slot.release()
+        if st.session_state.get("video"):
+            _, middle, _ = st.columns([1, 2, 1]) if VIDEO_SHAPES[shape][0] < VIDEO_SHAPES[shape][1] else (None, st, None)
+            middle.video(st.session_state["video"], format="video/mp4")
+            st.download_button("⬇️ Tải video về máy", st.session_state["video"], file_name="video_ky_niem.mp4",
+                               mime="video/mp4", type="primary", use_container_width=True, key="video_save")
+
+
 # ==================== PAGE 5: HỘ CHIẾU ====================
 MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ban_do_tinh.json")
 MEMORY_PAGE = 6  # số kỷ niệm hiện sẵn
@@ -5791,6 +6058,7 @@ def page_passport(data):
     if len(ordered) > limit:
         st.button(f"Xem thêm {len(ordered) - limit} kỷ niệm", key="memory_more",
                   on_click=lambda: st.session_state.update(memory_limit=limit + MEMORY_PAGE))
+    show_video_maker(memories, stamps)
     st.caption("Ranh giới tỉnh, thành trên bản đồ đã được vẽ đơn giản. Dữ liệu: Overture Maps Foundation, © những người đóng góp OpenStreetMap.")
 
 
