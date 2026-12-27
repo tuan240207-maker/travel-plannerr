@@ -11,7 +11,12 @@ from reportlab.platypus import (
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from xml.sax.saxutils import escape as xml_escape
+import altair as alt
+import hashlib
+import hmac
+import secrets
 import unicodedata
+import zipfile
 import html
 import streamlit as st
 import base64
@@ -24,9 +29,11 @@ import random
 import requests
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, date, timedelta
 from io import BytesIO
 from urllib.parse import urlencode
+from PIL import Image, ImageOps
 
 # PDF
 try:
@@ -44,18 +51,522 @@ st.set_page_config(page_title="Travel Planner", page_icon="✈️", layout="wide
 DATA_FILE = "travel_data.json"
 
 # ==================== DATA ====================
-def load_data():
-    if os.path.exists(DATA_FILE):
+PAGE_ACCOUNT = "👤 Tài khoản"
+
+# ==================== LƯU DỮ LIỆU ====================
+# Có 2 cách lưu:
+#  - Trên máy của mình: không cần cài gì thêm, mọi thứ nằm trong tệp cạnh ứng dụng.
+#  - Trên web: khi mục Secrets của Streamlit có DATABASE_URL thì ứng dụng bật phần tài khoản,
+#    mỗi người đăng nhập chỉ thấy dữ liệu của mình, và dữ liệu nằm trong cơ sở dữ liệu Postgres.
+# Không bao giờ ghi DATABASE_URL vào tệp này, vì ai có nó cũng đọc được dữ liệu của mọi người.
+PASSPORT_FILE = "ho_chieu.json"
+PHOTO_DIR = "anh_ky_niem"
+MAX_PHOTOS = 6            # số ảnh trong mỗi kỷ niệm
+MAX_ACCOUNT_PHOTOS = 60   # số ảnh của mỗi tài khoản, để không đầy chỗ lưu miễn phí
+PHOTO_SIDE = 1280         # ảnh được thu nhỏ về tối đa ngần này điểm ảnh mỗi cạnh
+LOGIN_COOKIE = "travel_planner_login"
+LOGIN_DAYS = 30
+
+
+class StorageError(Exception):
+    """Không đọc hoặc ghi được cơ sở dữ liệu."""
+
+
+def _database_url():
+    try:
+        text = str(st.secrets.get("DATABASE_URL", ""))
+    except Exception:  # máy không có tệp secrets.toml
+        return ""
+    found = re.search(r"postgres(?:ql)?://[^\s'\"]+", text)
+    return found.group(0) if found else ""
+
+
+DATABASE_URL = _database_url()
+
+TABLES = """
+CREATE TABLE IF NOT EXISTS tp_users (
+    id uuid PRIMARY KEY, name text UNIQUE NOT NULL, display text NOT NULL,
+    password text NOT NULL, recovery text NOT NULL,
+    fails integer NOT NULL DEFAULT 0, locked_until timestamptz, created timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS tp_data (
+    user_id uuid REFERENCES tp_users(id) ON DELETE CASCADE, kind text NOT NULL, body jsonb NOT NULL,
+    version integer NOT NULL DEFAULT 1, updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (user_id, kind));
+CREATE TABLE IF NOT EXISTS tp_photos (
+    id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES tp_users(id) ON DELETE CASCADE,
+    body bytea NOT NULL, created timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS tp_photos_user ON tp_photos (user_id);
+CREATE TABLE IF NOT EXISTS tp_logins (
+    token text PRIMARY KEY, user_id uuid NOT NULL REFERENCES tp_users(id) ON DELETE CASCADE, expires timestamptz NOT NULL);
+"""
+
+
+@st.cache_resource(show_spinner="Đang mở nơi lưu dữ liệu...")
+def _database(url):
+    from psycopg_pool import ConnectionPool
+    pool = ConnectionPool(url, min_size=0, max_size=5, max_idle=120, timeout=20, open=True,
+                          check=ConnectionPool.check_connection,
+                          kwargs={"prepare_threshold": None, "connect_timeout": 15})
+    try:
+        with pool.connection() as conn:
+            conn.execute(TABLES)
+    except Exception:
+        pool.close()
+        raise
+    return pool
+
+
+@contextmanager
+def _db():
+    """Một lần làm việc với cơ sở dữ liệu; xong hết mới ghi, có lỗi thì bỏ hết."""
+    try:
+        import psycopg
+        from psycopg_pool import PoolTimeout
+    except ImportError as error:
+        raise StorageError("Thiếu thư viện psycopg, hãy xem lại tệp requirements.txt.") from error
+    try:
+        with _database(DATABASE_URL).connection() as conn:
+            yield conn
+    except (psycopg.Error, PoolTimeout) as error:
+        print("Lỗi cơ sở dữ liệu:", type(error).__name__)  # không in nội dung, để không lộ mật khẩu kết nối
+        raise StorageError("Hiện không kết nối được nơi lưu dữ liệu. Bạn thử lại sau ít phút.") from error
+
+
+def current_user():
+    """Người đang đăng nhập: {"id", "name"}, hoặc None."""
+    return st.session_state.get("user") if DATABASE_URL else None
+
+
+def _read_json(path, empty):
+    if os.path.exists(path):
         try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
-            return {"trips": []}
-    return {"trips": []}
+            return empty
+    return empty
+
+
+def _write_json(path, body):
+    # Ghi ra tệp tạm rồi mới thay, để mất điện giữa chừng không hỏng tệp cũ
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(body, f, ensure_ascii=False, indent=2)
+    os.replace(path + ".tmp", path)
+
+
+def _load(kind, path, empty):
+    if not DATABASE_URL:
+        return _read_json(path, empty)
+    store = st.session_state.setdefault("store", {})
+    if kind not in store:
+        body, version = empty, 0
+        user = current_user()
+        if user:
+            with _db() as conn:
+                row = conn.execute("SELECT body, version FROM tp_data WHERE user_id = %s AND kind = %s",
+                                   (user["id"], kind)).fetchone()
+            if row:
+                body, version = row
+        store[kind] = {"body": body, "version": version}
+    return store[kind]["body"]
+
+
+def _save(kind, path, body):
+    if not DATABASE_URL:
+        _write_json(path, body)
+        return
+    entry = st.session_state.setdefault("store", {}).setdefault(kind, {"version": 0})
+    entry["body"] = body
+    user = current_user()
+    if not user:
+        return
+    text = json.dumps(body, ensure_ascii=False)
+    try:
+        with _db() as conn:
+            if entry["version"]:
+                row = conn.execute(
+                    "UPDATE tp_data SET body = %s, version = version + 1, updated = now() "
+                    "WHERE user_id = %s AND kind = %s AND version = %s RETURNING version",
+                    (text, user["id"], kind, entry["version"])).fetchone()
+            else:
+                row = conn.execute(
+                    "INSERT INTO tp_data (user_id, kind, body) VALUES (%s, %s, %s) "
+                    "ON CONFLICT DO NOTHING RETURNING version", (user["id"], kind, text)).fetchone()
+        st.session_state.pop("save_error", None)
+        if row:
+            entry["version"] = row[0]
+        else:
+            # Dữ liệu vừa được sửa ở máy khác: lấy bản mới nhất, không ghi đè lên
+            del st.session_state["store"][kind]
+            st.session_state["save_notice"] = ("Tài khoản này vừa được sửa ở một máy khác, nên thay đổi "
+                                               "gần nhất của bạn chưa được lưu. Bạn làm lại thay đổi đó nhé.")
+    except StorageError as error:
+        st.session_state["save_error"] = str(error)
+
+
+def load_data():
+    return _load("trips", DATA_FILE, {"trips": []})
+
 
 def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    _save("trips", DATA_FILE, data)
+
+
+def load_passport():
+    passport = _load("passport", PASSPORT_FILE, {"stamps": {}, "memories": []})
+    passport.setdefault("stamps", {})
+    passport.setdefault("memories", [])
+    return passport
+
+
+def save_passport(passport):
+    _save("passport", PASSPORT_FILE, passport)
+
+
+# ----- Ảnh kỷ niệm -----
+def shrink_photo(raw):
+    """Thu nhỏ ảnh và bỏ thông tin kèm theo (như nơi chụp); trả về None nếu không phải ảnh."""
+    try:
+        with Image.open(BytesIO(raw)) as picture:
+            if picture.width * picture.height > 80_000_000:
+                return None
+            picture.draft("RGB", (PHOTO_SIDE * 2, PHOTO_SIDE * 2))
+            picture = ImageOps.exif_transpose(picture).convert("RGB")
+            picture.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
+            out = BytesIO()
+            picture.save(out, "JPEG", quality=80, optimize=True)
+            return out.getvalue()
+    except Exception:
+        return None
+
+
+def _photo_path(photo_id):
+    return os.path.join(PHOTO_DIR, f"{uuid.UUID(str(photo_id))}.jpg")
+
+
+def add_photo(body, photo_id=None):
+    photo_id = str(uuid.UUID(photo_id)) if photo_id else str(uuid.uuid4())
+    if not DATABASE_URL:
+        os.makedirs(PHOTO_DIR, exist_ok=True)
+        with open(_photo_path(photo_id), "wb") as f:
+            f.write(body)
+        return photo_id
+    user = current_user()
+    if not user:
+        st.session_state.setdefault("guest_photos", {})[photo_id] = body
+        return photo_id
+    with _db() as conn:
+        # Mã ảnh lấy từ tệp sao lưu có thể đã nằm ở tài khoản khác, khi đó tạo mã mới
+        if conn.execute("SELECT 1 FROM tp_photos WHERE id = %s", (photo_id,)).fetchone():
+            photo_id = str(uuid.uuid4())
+        conn.execute("INSERT INTO tp_photos (id, user_id, body) VALUES (%s, %s, %s)", (photo_id, user["id"], body))
+    return photo_id
+
+
+@st.cache_data(max_entries=150, show_spinner=False)
+def _account_photo(user_id, photo_id):
+    with _db() as conn:
+        row = conn.execute("SELECT body FROM tp_photos WHERE id = %s AND user_id = %s",
+                           (photo_id, user_id)).fetchone()
+    return bytes(row[0]) if row else None
+
+
+def read_photo(photo_id):
+    try:
+        if not DATABASE_URL:
+            with open(_photo_path(photo_id), "rb") as f:
+                return f.read()
+        user = current_user()
+        if not user:
+            return st.session_state.get("guest_photos", {}).get(photo_id)
+        return _account_photo(user["id"], str(uuid.UUID(str(photo_id))))
+    except (OSError, ValueError, StorageError):
+        return None
+
+
+def delete_photos(photo_ids):
+    for photo_id in photo_ids:
+        try:
+            if not DATABASE_URL:
+                os.remove(_photo_path(photo_id))
+            elif not current_user():
+                st.session_state.get("guest_photos", {}).pop(photo_id, None)
+            else:
+                with _db() as conn:
+                    conn.execute("DELETE FROM tp_photos WHERE id = %s AND user_id = %s",
+                                 (photo_id, current_user()["id"]))
+        except (OSError, ValueError, StorageError):
+            pass  # ảnh còn sót lại không ảnh hưởng gì
+
+
+def photo_room(passport):
+    """Còn thêm được bao nhiêu ảnh nữa."""
+    used = sum(len(m.get("photos", [])) for m in passport["memories"])
+    return max(0, MAX_ACCOUNT_PHOTOS - used) if DATABASE_URL else 10_000
+
+
+# ----- Tài khoản -----
+def _hash_secret(secret):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(secret.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _check_secret(secret, saved):
+    salt, digest = saved.split("$")
+    made = hashlib.scrypt(secret.encode("utf-8"), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1)
+    return hmac.compare_digest(made.hex(), digest)
+
+
+NOBODY = "00" * 16 + "$" + "00" * 64  # để tên sai cũng tốn thời gian như mật khẩu sai
+
+
+def _user_key(name):
+    return unicodedata.normalize("NFC", name.strip()).lower()
+
+
+def _new_recovery():
+    letters = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # bỏ các chữ dễ nhìn nhầm
+    return "-".join("".join(secrets.choice(letters) for _ in range(4)) for _ in range(4))
+
+
+def _tidy_recovery(code):
+    return re.sub(r"[^A-Z0-9]", "", code.upper())
+
+
+def account_problem(name, password, again):
+    """Lý do chưa tạo được tài khoản, hoặc None."""
+    if not re.fullmatch(r"[\w.-]{3,30}", name.strip()):
+        return "Tên đăng nhập dài 3 đến 30 ký tự, chỉ gồm chữ, số, dấu chấm, gạch ngang hoặc gạch dưới."
+    return password_problem(password, again)
+
+
+def password_problem(password, again):
+    if len(password) < 8:
+        return "Mật khẩu cần ít nhất 8 ký tự."
+    if len(password) > 200:
+        return "Mật khẩu dài quá."
+    if password != again:
+        return "Hai ô mật khẩu chưa giống nhau."
+    return None
+
+
+def register(name, password):
+    """Tạo tài khoản; trả về (người dùng, mã khôi phục), hoặc (None, None) khi tên đã có người dùng."""
+    recovery = _new_recovery()
+    user = {"id": str(uuid.uuid4()), "name": name.strip()}
+    with _db() as conn:
+        made = conn.execute(
+            "INSERT INTO tp_users (id, name, display, password, recovery) VALUES (%s, %s, %s, %s, %s) "
+            "ON CONFLICT (name) DO NOTHING RETURNING id",
+            (user["id"], _user_key(name), user["name"], _hash_secret(password),
+             _hash_secret(_tidy_recovery(recovery)))).fetchone()
+    return (user, recovery) if made else (None, None)
+
+
+def _verify(name, secret, column):
+    """Kiểm tra mật khẩu hoặc mã khôi phục. Sai 5 lần thì khóa 10 phút. Trả về (người dùng, lỗi)."""
+    wrong = "Tên đăng nhập hoặc mật khẩu chưa đúng." if column == "password" else "Tên đăng nhập hoặc mã khôi phục chưa đúng."
+    with _db() as conn:
+        # Cộng trước một lần sai rồi mới kiểm tra, để thử nhiều lần cùng lúc cũng bị đếm đủ
+        row = conn.execute(
+            "UPDATE tp_users SET fails = CASE WHEN fails >= 5 THEN 1 ELSE fails + 1 END, "
+            "locked_until = CASE WHEN fails = 4 THEN now() + interval '10 minutes' ELSE locked_until END "
+            "WHERE name = %s AND (locked_until IS NULL OR locked_until < now()) "
+            "RETURNING id, display, password, recovery", (_user_key(name),)).fetchone()
+        known = row or conn.execute("SELECT 1 FROM tp_users WHERE name = %s", (_user_key(name),)).fetchone()
+    if not row:
+        _check_secret(secret[:200], NOBODY)
+        return None, "Bạn đã nhập sai nhiều lần. Hãy đợi 10 phút rồi thử lại." if known else wrong
+    if not _check_secret(secret[:200], row[2] if column == "password" else row[3]):
+        return None, wrong
+    with _db() as conn:
+        conn.execute("UPDATE tp_users SET fails = 0, locked_until = NULL WHERE id = %s", (row[0],))
+    return {"id": str(row[0]), "name": row[1]}, None
+
+
+def set_password(user_id, password, new_recovery=False):
+    """Đổi mật khẩu và đăng xuất ở mọi máy khác; có thể tạo luôn mã khôi phục mới."""
+    recovery = _new_recovery() if new_recovery else None
+    with _db() as conn:
+        conn.execute("UPDATE tp_users SET password = %s WHERE id = %s", (_hash_secret(password), user_id))
+        if recovery:
+            conn.execute("UPDATE tp_users SET recovery = %s WHERE id = %s",
+                         (_hash_secret(_tidy_recovery(recovery)), user_id))
+        conn.execute("DELETE FROM tp_logins WHERE user_id = %s", (user_id,))
+    return recovery
+
+
+def _token_key(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def start_login(user, remember):
+    """Đăng nhập trong phiên này; những gì làm lúc chưa đăng nhập được đưa vào tài khoản."""
+    guest = {"trips": load_data(), "passport": load_passport(),
+             "photos": dict(st.session_state.get("guest_photos", {}))} if not current_user() else None
+    recovery = st.session_state.get("new_recovery")
+    for key in list(st.session_state):
+        if key != "nav_page":
+            del st.session_state[key]
+    st.session_state["user"] = user
+    if recovery:
+        st.session_state["new_recovery"] = recovery
+    if guest:
+        merge_into_current(guest["trips"], guest["passport"], guest["photos"].get)
+    if remember:
+        token = secrets.token_urlsafe(32)
+        with _db() as conn:
+            conn.execute("DELETE FROM tp_logins WHERE expires < now()")
+            conn.execute("INSERT INTO tp_logins (token, user_id, expires) VALUES (%s, %s, now() + %s * interval '1 day')",
+                         (_token_key(token), user["id"], LOGIN_DAYS))
+        st.session_state["login_token"] = token
+        st.session_state["cookie"] = (token, LOGIN_DAYS * 86400)
+
+
+def _login_token():
+    if st.session_state.get("login_token"):
+        return st.session_state["login_token"]
+    try:
+        token = st.context.cookies.get(LOGIN_COOKIE)
+        return token if isinstance(token, str) else None
+    except Exception:
+        return None
+
+
+def resume_login():
+    """Mở lại trang thì nhận ra người đã chọn ghi nhớ đăng nhập."""
+    if not DATABASE_URL or current_user() or st.session_state.get("login_checked"):
+        return
+    st.session_state["login_checked"] = True
+    token = _login_token()
+    if not token:
+        return
+    try:
+        with _db() as conn:
+            row = conn.execute("SELECT u.id, u.display FROM tp_logins l JOIN tp_users u ON u.id = l.user_id "
+                               "WHERE l.token = %s AND l.expires > now()", (_token_key(token),)).fetchone()
+        if row:
+            st.session_state["user"] = {"id": str(row[0]), "name": row[1]}
+            st.session_state["login_token"] = token
+    except StorageError as error:
+        st.session_state["login_checked"] = False
+        st.session_state["save_error"] = str(error)
+
+
+def end_login(leave=True):
+    token = _login_token()
+    if token:
+        try:
+            with _db() as conn:
+                conn.execute("DELETE FROM tp_logins WHERE token = %s", (_token_key(token),))
+        except StorageError:
+            pass
+    st.session_state.clear()
+    st.session_state["login_checked"] = True
+    st.session_state["cookie"] = ("", 0)
+    if leave:
+        st.session_state["nav_page"] = PAGE_ACCOUNT
+
+
+def cookie_frame():
+    """Ghi hoặc xóa cookie ghi nhớ đăng nhập trong trình duyệt."""
+    if "cookie" not in st.session_state:
+        return
+    token, age = st.session_state["cookie"]
+    script = (f"<script>document.cookie = '{LOGIN_COOKIE}={token}; Max-Age={age}; Path=/; SameSite=Lax'"
+              " + (location.protocol === 'http:' || document.referrer.startsWith('http:') ? '' : '; Secure');</script>")
+    if hasattr(st, "iframe"):
+        st.iframe(script, height=1)
+    else:
+        import streamlit.components.v1 as components
+        components.html(script, height=0)
+
+
+# ----- Gộp và sao lưu -----
+def _is_day(text):
+    try:
+        datetime.strptime(str(text), "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _good_trip(trip):
+    return (isinstance(trip, dict) and all(isinstance(trip.get(k), str) and trip[k] for k in ("id", "name", "destination"))
+            and _is_day(trip.get("start_date")) and _is_day(trip.get("end_date")) and trip["start_date"] <= trip["end_date"]
+            and isinstance(trip.get("schedule", {}), dict)
+            and all(_is_day(day) and isinstance(rows, list) and all(isinstance(a, dict) for a in rows)
+                    for day, rows in trip.get("schedule", {}).items()))
+
+
+def merge_into_current(trips, passport, photo_of):
+    """Thêm chuyến đi, con dấu và kỷ niệm vào dữ liệu đang có; cái nào có rồi thì giữ nguyên.
+    photo_of(mã ảnh) trả về nội dung ảnh. Trả về (số chuyến, số con dấu, số kỷ niệm) đã thêm."""
+    data, mine = load_data(), load_passport()
+    known = {t.get("id") for t in data["trips"]}
+    new_trips = [t for t in (trips or {}).get("trips", []) if _good_trip(t) and t["id"] not in known]
+    data["trips"].extend(new_trips)
+    stamps = 0
+    for province, day in (passport or {}).get("stamps", {}).items():
+        if province in DESTINATIONS and _is_day(day) and province not in mine["stamps"]:
+            mine["stamps"][province] = day
+            stamps += 1
+    known, added = {m["id"] for m in mine["memories"]}, 0
+    for memory in (passport or {}).get("memories", []):
+        if (not isinstance(memory, dict) or memory.get("province") not in DESTINATIONS
+                or not _is_day(memory.get("date")) or str(memory.get("id")) in known):
+            continue
+        photos = []
+        for photo_id in list(memory.get("photos") or [])[:MAX_PHOTOS]:
+            body = photo_of(photo_id)
+            if body and photo_room(mine) > len(photos):
+                try:
+                    photos.append(add_photo(body, str(photo_id)))
+                except ValueError:
+                    continue
+        mine["memories"].append({
+            "id": str(memory.get("id") or uuid.uuid4()), "province": memory["province"], "date": memory["date"],
+            "photos": photos, **{k: str(memory.get(k) or "") for k in ("place", "text", "trip", "created")}})
+        mine["stamps"].setdefault(memory["province"], memory["date"])
+        added += 1
+    if new_trips:
+        save_data(data)
+    if stamps or added:
+        save_passport(mine)
+    return len(new_trips), stamps, added
+
+
+def make_backup():
+    passport, out = load_passport(), BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as pack:
+        pack.writestr("chuyen_di.json", json.dumps(load_data(), ensure_ascii=False, indent=2))
+        pack.writestr("ho_chieu.json", json.dumps(passport, ensure_ascii=False, indent=2))
+        for memory in passport["memories"]:
+            for photo_id in memory.get("photos", []):
+                body = read_photo(photo_id)
+                if body:
+                    pack.writestr(f"anh/{photo_id}.jpg", body)
+    return out.getvalue()
+
+
+def restore_backup(file):
+    """Đọc tệp sao lưu và gộp vào dữ liệu đang có; tệp hỏng thì báo ValueError."""
+    try:
+        with zipfile.ZipFile(file) as pack:
+            if sum(info.file_size for info in pack.infolist()) > 300_000_000:
+                raise ValueError
+            names = set(pack.namelist())
+            trips = json.loads(pack.read("chuyen_di.json"))
+            passport = json.loads(pack.read("ho_chieu.json"))
+            if not (isinstance(trips, dict) and isinstance(trips.get("trips"), list) and isinstance(passport, dict)
+                    and isinstance(passport.get("stamps"), dict) and isinstance(passport.get("memories"), list)):
+                raise ValueError
+            return merge_into_current(
+                trips, passport,
+                lambda photo_id: shrink_photo(pack.read(f"anh/{photo_id}.jpg")) if f"anh/{photo_id}.jpg" in names else None)
+    except (zipfile.BadZipFile, KeyError, ValueError, TypeError, AttributeError) as error:
+        raise ValueError("Tệp này không phải tệp sao lưu của Travel Planner.") from error
+
 
 def time_to_min(t):
     h, m = map(int, t.split(":"))
@@ -1955,6 +2466,30 @@ APP_CSS = """
 .price-tip .l, .price-tip .n { font-size: 13px; color: #6B4A08; }
 .price-tip .v { font-size: 20px; font-weight: 700; color: var(--den-long); margin: 2px 0; }
 
+/* ===== Hộ chiếu ===== */
+.stamp-page { background: #fff; border: 1px solid var(--vien); border-radius: 16px; padding: 18px; text-align: center; margin-bottom: 12px; }
+.stamp-page img { width: 210px; max-width: 80%; }
+.stamp-page img.dong { transform: rotate(-6deg); }
+.stamp-page img.moi { animation: dong-dau .45s cubic-bezier(.2,.9,.3,1.2); }
+@keyframes dong-dau { from { transform: rotate(8deg) scale(1.9); opacity: 0; } to { transform: rotate(-6deg) scale(1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .stamp-page img.moi { animation: none; } }
+.stamp-page .n { font-family: var(--tieu-de); font-weight: 700; font-size: 27px; color: var(--bien-dam); margin-top: 8px; }
+.stamp-page .d { font-size: 14px; color: var(--chu-phu); }
+.stamp-region { font-weight: 700; font-size: 16px; margin: 10px 0 8px; }
+.stamps { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px; background: #fff; border: 1px solid var(--vien); border-radius: 16px; padding: 18px; margin-bottom: 14px; }
+.stamps img { width: 100%; display: block; }
+.stamps img.dong { transform: rotate(var(--xoay)); }
+.stamps img.trong, .stamp-page img.trong { opacity: .45; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--chu-phu); margin-bottom: 12px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+[class*="st-key-memory_card"] { background: #fff; border-radius: 16px; }
+.memory { display: flex; gap: 16px; align-items: flex-start; margin-bottom: 10px; }
+.memory img { width: 84px; flex: 0 0 84px; transform: rotate(-6deg); }
+.memory > div { min-width: 0; overflow-wrap: anywhere; }
+.memory .n { font-weight: 700; font-size: 18px; color: var(--bien-dam); }
+.memory .d { font-size: 13px; color: var(--chu-phu); margin: 2px 0 8px; }
+.memory .t { font-size: 15px; line-height: 1.6; color: var(--chu); }
+
 /* ===== Chi phí ===== */
 .cost { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .cost > div { background: #fff; border: 1px solid var(--vien); border-radius: 14px; padding: 13px 16px; display: flex; gap: 12px; align-items: center; }
@@ -2697,6 +3232,7 @@ def page_trips(data):
     # ==================== HERO ====================
     hero("nui", "Chuyến đi của tôi",
          "Tạo mới, chỉnh sửa và theo dõi mọi hành trình tại một nơi.")
+    guest_notice()
 
     # ==================== STATS ====================
     upcoming = sum(1 for t in trips if trip_status(t) == "Sắp tới")
@@ -4431,6 +4967,7 @@ def page_schedule(data):
     # ==================== HERO ====================
     hero("bien", "Lập lịch trình",
          "Sắp xếp hoạt động, thời gian và địa điểm cho từng ngày.")
+    guest_notice()
 
     if not data.get("trips"):
         st.info("Chưa có chuyến đi. Vui lòng tạo chuyến đi trước.")
@@ -4785,11 +5322,629 @@ def page_schedule(data):
                 st.link_button("🧭 Mở đường đi cả ngày trên Google Maps", maps_directions(ordered))
 
 
+# ==================== CON DẤU HỘ CHIẾU ====================
+# Mỗi tỉnh/thành một hình riêng, vẽ trong khung 100 x 100. Chữ "MUC" được thay bằng màu mực của con dấu,
+# chữ "GIAY" là màu giấy (chỗ khoét trắng).
+
+def _quanh(shape, count, start=0):
+    """Lặp lại một hình quanh tâm (50, 50), dùng để vẽ hoa."""
+    return "".join(f'<g transform="rotate({start + 360 / count * i:.1f} 50 50)">{shape}</g>' for i in range(count))
+
+
+def _net(d, width=3):
+    """Nét vẽ không tô."""
+    return f'<path d="{d}" fill="none" stroke="MUC" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"/>'
+
+
+def _khoet(d, width=2.2):
+    """Nét khoét trắng trên phần đã tô."""
+    return f'<path d="{d}" fill="none" stroke="GIAY" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"/>'
+
+
+def _to(d, color="MUC"):
+    return f'<path d="{d}" fill="{color}"/>'
+
+
+_SONG = _net("M14 84q6-5 12 0t12 0 12 0 12 0 12 0 12 0", 2.6) + _net("M26 92q6-5 12 0t12 0 12 0 12 0", 2.6)
+
+# tỉnh/thành: (tên hình, nét vẽ)
+STAMP_ART = {
+    "Hà Nội": ("Khuê Văn Các",
+        _to("M20 36q14-3 18-14h24q4 11 18 14l-3 5H23zM30 20q8-2 10-8h20q2 6 10 8l-2 3H32z") + _to("M27 42h46v26H27z")
+        + '<circle cx="50" cy="55" r="9.5" fill="GIAY"/>' + _net("M50 46v18M41 55h18M44 49l12 12M56 49L44 61", 1.6)
+        + _to("M28 70h9v20h-9zM63 70h9v20h-9zM22 90h56v4H22zM24 68h52v4H24z")),
+    "Hải Phòng": ("Hoa phượng đỏ",
+        _quanh(_to("M50 46C40 34 36 22 42 14q4-5 8 0 4-5 8 0c6 8 2 20-8 32z"), 5)
+        + _quanh(_khoet("M50 40V24", 1.8), 5) + _quanh(_net("M50 50Q52 40 57 34", 1.8) + '<circle cx="57" cy="33" r="2.4" fill="GIAY" stroke="MUC" stroke-width="1.4"/>', 5, 36)
+        + '<circle cx="50" cy="50" r="6" fill="GIAY" stroke="MUC" stroke-width="2.4"/>'),
+    "Tuyên Quang": ("Cột cờ Lũng Cú",
+        _to("M50 8h2.6v24H50z") + _to("M53 9q9-4 16 0t14 0v17q-7 4-14 0t-16 0z")
+        + _to("M68 12.5l1.5 3.9h4.1l-3.3 2.5 1.2 4-3.5-2.4-3.5 2.4 1.2-4-3.3-2.5h4.1z", "GIAY")
+        + _to("M44 34h14l3 34H41z") + _khoet("M43 42h16M42.5 50h17M42 58h18", 1.8) + _to("M38 68h26v5H38z")
+        + _to("M8 92l18-16 8 5 10-6h14l12 6 8-7 16 18z")),
+    "Lào Cai": ("Fansipan và ruộng bậc thang",
+        _to("M12 60L36 24l9 12 11-18 32 42z") + _to("M36 24l-7 11 6 4 4-4 5 2zM56 18l-8 13 6 5 5-6 7 4z", "GIAY")
+        + _net("M10 68q20-9 40 0t40 0M13 76q18-8 37 0t37 0M19 84q16-7 31 0t31 0M28 92q11-5 22 0t22 0", 3)),
+    "Thái Nguyên": ("Búp chè Tân Cương",
+        _net("M50 94V48", 3.4) + _to("M50 50C42 38 42 20 50 8c8 12 8 30 0 42z") + _khoet("M50 44V20", 1.8)
+        + _to("M49 66C32 64 20 52 16 34c18 2 31 13 33 32zM51 72c17-2 29-14 33-32-18 2-31 13-33 32z")
+        + _khoet("M44 60Q34 46 24 40M56 66q10-14 20-20", 1.8)
+        + _to("M49 88c-12 0-21-6-26-17 13-1 22 5 26 17zM51 92c11 0 19-5 24-15-12-1-20 4-24 15z")),
+    "Phú Thọ": ("Trống đồng Hùng Vương",
+        '<circle cx="50" cy="50" r="42" fill="none" stroke="MUC" stroke-width="3"/>'
+        '<circle cx="50" cy="50" r="36" fill="none" stroke="MUC" stroke-width="4.5" stroke-dasharray="2.4 2.4"/>'
+        + _quanh(_to("M46 24q3-5 8-4l5-3-3 5q3 1 6 5-7-2-9 1-4 1-7-4z"), 8)
+        + '<circle cx="50" cy="50" r="20" fill="none" stroke="MUC" stroke-width="2"/>'
+        + _quanh(_to("M46.5 45L50 32l3.5 13z"), 12) + '<circle cx="50" cy="50" r="7" fill="MUC"/>'),
+    "Bắc Ninh": ("Nón quai thao",
+        _net("M20 40Q22 66 40 72M80 40Q78 66 60 72", 2.6)
+        + '<ellipse cx="50" cy="32" rx="43" ry="24" fill="MUC"/>'
+        + _khoet("M50 25V10M41 27L22 15M59 27L78 15M38 32H9M62 32h29M41 37L22 49M59 37l19 12M50 39v15", 1.5)
+        + '<ellipse cx="50" cy="32" rx="37" ry="19" fill="none" stroke="GIAY" stroke-width="1.6"/><ellipse cx="50" cy="32" rx="12" ry="7" fill="MUC" stroke="GIAY" stroke-width="2"/>'
+        + _to("M36 70h9l3 24H31zM55 70h9l5 24H52z") + _khoet("M37 77l-2 15M40.500 77v15M43.500 77l1 15M56.500 77l-1 15M59.500 77v15M63 77l2 15", 1.4)),
+    "Quảng Ninh": ("Vịnh Hạ Long",
+        _to("M10 76q-1-26 7-40 6-9 12 0 6 10 6 40zM66 76q0-34 8-44 6-7 11 3 6 13 5 41z") + _khoet("M18 44l3 12M25 46l-2 16M75 42l3 12M82 46l-2 16", 1.8)
+        + _to("M49 30q-12 10-12 34h12zM52 24q15 14 13 40H52z") + _khoet("M41 50h8M39 57h10M52 42h10M52 50h12M52 57h13", 1.8)
+        + _to("M34 67h34l-5 9H39z") + _SONG),
+    "Ninh Bình": ("Đò Tràng An",
+        _to("M8 66Q10 30 28 20q8-5 14 4 5-11 16-9 20 6 34 51H72Q70 46 54 46T36 66z") + _khoet("M22 36l-4 16M34 28l-2 12M62 26l5 14M76 42l5 14", 1.8)
+        + _to("M30 76h42q-5 9-12 9H42q-8 0-12-9z") + _to("M49 60h6l3 16H46z") + _to("M43 60l9-8 9 8z") + _net("M58 66l14 18", 2.2) + _net("M12 92q6-4 12 0t12 0 12 0 12 0 12 0 12 0", 2.4)),
+    "Hưng Yên": ("Nhãn lồng",
+        _net("M50 8Q46 24 50 38M49 22Q36 26 32 40M50 24q14 4 18 16", 2.6)
+        + _to("M52 14q16-10 32 2-16 9-32-2zM47 14Q32 4 18 14q14 10 29 0z") + _khoet("M56 14h22M43 14H24", 1.6)
+        + "".join(f'<circle cx="{x}" cy="{y}" r="10.4" fill="MUC" stroke="GIAY" stroke-width="2"/><path d="M{x - 5} {y - 1}q1-5 5-6" fill="none" stroke="GIAY" stroke-width="1.8" stroke-linecap="round"/>'
+                  for x, y in ((31, 47), (50, 44), (69, 47), (40, 62), (60, 62), (30, 76), (50, 79), (70, 76)))),
+    "Cao Bằng": ("Thác Bản Giốc",
+        _to("M6 40Q14 20 26 26q8-12 18-3 10-13 22-1 14-6 28 18z") + _to("M12 44h76l-5 30H17z")
+        + _khoet("M22 47v24M29 47v15M36 47v26M43 47v18M50 47v26M57 47v16M64 47v26M71 47v18M78 47v23", 3.2) + _SONG),
+    "Lạng Sơn": ("Hoa hồi xứ Lạng",
+        _quanh(_to("M50 48C42 38 43 22 50 7c7 15 8 31 0 41z") + '<ellipse cx="50" cy="28" rx="2.6" ry="7" fill="GIAY"/><circle cx="50" cy="28" r="1.9" fill="MUC"/>', 8)
+        + '<circle cx="50" cy="50" r="5.5" fill="GIAY" stroke="MUC" stroke-width="2.6"/>'),
+    "Điện Biên": ("Hoa ban",
+        _quanh(_to("M50 48C36 38 33 20 43 11q7-5 14 0c10 9 7 27-7 37z") + _khoet("M50 42V18M50 34l-6-10M50 34l6-10", 1.6), 5)
+        + _quanh(_net("M50 50q1-9-3-15", 1.8) + '<circle cx="47" cy="34" r="2" fill="MUC"/>', 5, 36) + '<circle cx="50" cy="50" r="4.5" fill="MUC"/>'),
+    "Lai Châu": ("Biển mây Pu Ta Leng",
+        '<circle cx="70" cy="24" r="10" fill="MUC"/>' + _to("M10 66L38 22l12 18 8-10 32 36z") + _khoet("M38 32l-10 18M50 48l-6 10M58 40l8 14", 2)
+        + _to("M8 72q2-10 13-8 5-9 15-4 8-8 17 0 10-5 14 4 12-3 17 8 8 0 7 7H12q-7-2-4-7z", "GIAY")
+        + _net("M10 74q2-10 12-8 5-8 14-4 8-7 16 0 10-4 14 5 11-3 16 7M22 84q5-6 12-2 8-6 15 0 9-5 15 2 7-1 11 4M36 93h28", 2.8)),
+    "Sơn La": ("Mận hậu Mộc Châu",
+        _net("M50 34Q50 18 60 8M50 34Q40 22 32 20", 2.8) + _to("M58 14q14-10 28 0-14 11-28 0z") + _khoet("M63 14h17", 1.6)
+        + '<circle cx="34" cy="58" r="22" fill="MUC"/><circle cx="66" cy="62" r="22" fill="MUC" stroke="GIAY" stroke-width="2.4"/>'
+        + _khoet("M66 42q-9 18-1 38M34 38q-8 14-3 32M54 60q1-8 6-11M21 56q1-8 6-11", 2)),
+    "Thanh Hóa": ("Thành nhà Hồ",
+        _to("M8 38h84v46H8z") + _to("M16 84V66q0-11 9-11t9 11v18zM39 84V60q0-13 11-13t11 13v24zM66 84V66q0-11 9-11t9 11v18z", "GIAY")
+        + _khoet("M8 46h28M64 46h28M22 38v8M36 38v6M64 38v6M78 38v8M36 54v10M64 54v10", 1.6)
+        + _to("M34 38v-9h32v9zM26 29q9-2 12-11h24q3 9 12 11z") + _to("M6 84h88v5H6z")),
+    "Nghệ An": ("Sen làng Sen",
+        _to("M50 14c12 12 15 32 0 52-15-20-12-40 0-52z") + _to("M33 24c10 4 15 22 14 42C30 56 25 38 33 24zM67 24c-10 4-15 22-14 42 17-10 22-28 14-42z")
+        + _to("M15 38c14 0 25 12 30 30C28 68 15 56 15 38zM85 38c-14 0-25 12-30 30 17 0 30-12 30-30z")
+        + _khoet("M50 24v32M36 34q4 12 7 24M64 34q-4 12-7 24M23 45q10 6 16 17M77 45q-10 6-16 17", 1.7)
+        + _to("M10 78q40-14 80 0-40 14-80 0z") + _khoet("M50 74v8M50 78H24M50 78h26", 1.5)),
+    "Hà Tĩnh": ("Bưởi Phúc Trạch",
+        '<circle cx="50" cy="52" r="40" fill="MUC"/><circle cx="50" cy="52" r="33.5" fill="GIAY"/><g transform="translate(0 2)">'
+        + _quanh(_to("M50 46L40 24q10-9 20 0z") + _khoet("M50 40V26M46.5 34l-2-7M53.5 34l2-7", 1.3), 9) + "</g>"
+        + _to("M50 12Q56 2 72 5 68 16 50 13z")),
+    "Quảng Trị": ("Động Phong Nha",
+        _to("M6 84Q4 34 34 18q16-9 32 0 30 16 28 66z") + _to("M20 78q0-30 12-38l4 14 4-20 5 14 6-18 5 20 5-14 4 16 4-14q12 8 11 40z", "GIAY")
+        + _to("M34 70h32q-4 7-10 7H44q-6 0-10-7z") + _to("M48 58h5l2 12h-9z") + _to("M44 58l6.5-5 6.5 5z") + _net("M24 88q6-4 12 0t12 0 12 0 12 0", 2.4)),
+    "Huế": ("Tháp Thiên Mụ",
+        _to("M49 4h2v8h-2zM43 18l7-8 7 8z")
+        + "".join(_to(f"M{50 - 6 - i * 2.4:.1f} {20 + i * 10}h{12 + i * 4.8:.1f}v7h-{12 + i * 4.8:.1f}zM{50 - 9 - i * 2.4:.1f} {27.2 + i * 10:.1f}h{18 + i * 4.8:.1f}l-2 2.2h-{14 + i * 4.8:.1f}z")
+                  + _to(f"M48.2 {21.5 + i * 10}h3.6v4h-3.6z", "GIAY") for i in range(7))
+        + _to("M18 90h64v4H18z")),
+    "Đà Nẵng": ("Đèn lồng Hội An",
+        _net("M50 4v10", 2.6) + _to("M40 14h20v6H40z") + _to("M50 21c26 0 34 12 34 22S74 65 50 65 16 53 16 43s8-22 34-22z")
+        + _khoet("M50 22v42M38 23q-12 20 0 40M62 23q12 20 0 40M27 27q-14 16 0 32M73 27q14 16 0 32", 1.8) + _to("M40 66h20v6H40z")
+        + _net("M43 74v14M50 74v20M57 74v14", 2.6)),
+    "Quảng Ngãi": ("Tỏi Lý Sơn",
+        _to("M46 6q4-3 8 0-2 18 5 25 25 11 25 33c0 18-18 26-34 26s-34-8-34-26c0-22 21-28 25-33 7-9 6-16 5-25z")
+        + _khoet("M50 34Q34 54 44 86M50 34q16 20 6 52M46 34Q22 46 26 76M54 34q24 12 20 42", 2) + _net("M38 92l-3 4M46 93l-1 4M54 93l1 4M62 92l3 4", 2)),
+    "Gia Lai": ("Nhà rông Tây Nguyên",
+        _to("M50 4q8 26 28 54H22Q42 30 50 4z") + _khoet("M41 34h18M37 42h26M32 50h36M45 26h10", 1.7) + _net("M50 4l-5-3M50 4l5-3", 2)
+        + _to("M28 60h44v14H28z") + _to("M45 63h10v11H45z", "GIAY") + _to("M20 74h60v4H20zM26 78h4v14h-4zM38 78h4v14h-4zM58 78h4v14h-4zM70 78h4v14h-4z")
+        + _net("M46 78l-3 14M54 78l3 14M45 83h10M44 88h12", 1.8)),
+    "Khánh Hòa": ("Tháp Bà Ponagar",
+        _to("M50 6q5 6 5 12h-10q0-6 5-12zM41 18h18l2 10H39zM36 28h28l2 11H34zM30 39h40v6H30zM32 45h36v40H32z")
+        + _to("M44 85V66q0-9 6-13 6 4 6 13v19z", "GIAY") + _khoet("M37 49v32M63 49v32M42 22h16M39 33h22", 1.7)
+        + _to("M14 62q0-7 5-11 5 4 5 11v23H14zM76 62q0-7 5-11 5 4 5 11v23H76zM8 85h84v5H8z")),
+    "Lâm Đồng": ("Hoa dã quỳ Đà Lạt",
+        _quanh(_to("M50 44C43 34 43 18 50 7c7 11 7 27 0 37z") + _khoet("M50 34V16", 1.4), 12)
+        + '<circle cx="50" cy="50" r="13" fill="MUC" stroke="GIAY" stroke-width="2.4"/>'
+        + _quanh('<circle cx="50" cy="42" r="1.6" fill="GIAY"/>', 9) + _quanh('<circle cx="50" cy="46" r="1.4" fill="GIAY"/>', 5)),
+    "Đắk Lắk": ("Voi Buôn Đôn",
+        _to("M20 46q4-18 28-18 10 0 16 3 4-9 14-9 13 1 14 15 1 8-1 20-1 12-7 12-5 0-5-5h4q2-3 1-13-1-4-4-5-2 6-9 7l1 31H61l-1-18q-10 4-20 1l-1 17H27l-2-20q-5 5-6 13l-4-1q0-15 5-31z")
+        + _khoet("M66 32q-6 9 2 17 7-1 9-8", 2) + '<circle cx="82" cy="33" r="1.9" fill="GIAY"/>' + _to("M80 46q8 4 14 0-6 9-14 4z")
+        + _to("M34 28h20l3 8H31z") + _khoet("M31 36h26", 1.6)),
+    "Hồ Chí Minh": ("Chợ Bến Thành",
+        _to("M50 6l12 12H38zM40 19h20v30H40z") + '<circle cx="50" cy="32" r="7.6" fill="GIAY"/>' + _net("M50 27v5h4", 2)
+        + _to("M36 49h28v4H36zM6 62l10-9h68l10 9zM10 63h80v25H10z") + _to("M41 88V74q0-8 9-8t9 8v14zM16 70h7v8h-7zM28 70h7v8h-7zM65 70h7v8h-7zM77 70h7v8h-7z", "GIAY") + _to("M6 88h88v4H6z")),
+    "Cần Thơ": ("Chợ nổi Cái Răng",
+        _net("M66 62V8", 2.6) + _to("M62 12q-9 3-7 12 8 0 8-10zM68 20q10 0 11 9-9 2-11-7zM62 30q-10 1-10 10 9 2 11-7z")
+        + _to("M28 50q10-14 28 0v14H28z") + _khoet("M35 47v16M42 44v18M49 46v17", 1.7) + _to("M6 62q16 6 38 5 26 0 50-9-4 21-20 21H26Q11 79 6 62z")
+        + '<circle cx="82" cy="62" r="2.4" fill="GIAY"/>' + _to("M18 62a5 5 0 0110-1zM70 61a5 5 0 0110-3z") + _SONG),
+    "Đồng Nai": ("Cây cổ thụ Nam Cát Tiên",
+        _to("M50 6q12-3 16 7 13-1 14 11 10 6 3 16-4 9-16 6-7 7-17 2-10 5-17-2-12 3-16-6-7-10 3-16 1-12 14-11 4-10 16-7z")
+        + _khoet("M34 24q4-6 10-5M58 20q6 0 8 5M40 36q6 4 12 0M64 34q4 1 7-2", 2)
+        + _to("M45 44h10q0 24 6 32 8 9 24 14H60q-6-3-8-12l-2 12-3-12q-2 9-8 12H15q16-5 24-14 6-8 6-32z") + _to("M8 90h84v3.5H8z")),
+    "Tây Ninh": ("Cáp treo núi Bà Đen",
+        _to("M4 86Q28 62 44 36q6-8 13 0 18 30 39 50z") + _khoet("M48 46L36 64M56 48l12 20M50 58l-4 14", 2)
+        + _net("M8 34L92 10", 2.4) + _net("M27 29v7M68 17v7", 2)
+        + _to("M19 36h16q3 0 3 3v8q0 4-4 4H20q-4 0-4-4v-8q0-3 3-3zM60 24h16q3 0 3 3v8q0 4-4 4H61q-4 0-4-4v-8q0-3 3-3z") + _khoet("M20 42h14M61 30h14", 3.4)
+        + _to("M6 88h88v4H6z")),
+    "Vĩnh Long": ("Dừa xứ Bến Tre",
+        '<circle cx="38" cy="46" r="29" fill="MUC"/>' + _khoet("M22 34q4-9 13-11", 2.4)
+        + '<g fill="GIAY"><circle cx="34" cy="38" r="2.6"/><circle cx="42" cy="36" r="2.6"/><circle cx="39" cy="44" r="2.6"/></g>'
+        + '<circle cx="64" cy="66" r="25" fill="MUC" stroke="GIAY" stroke-width="2.6"/><circle cx="64" cy="66" r="19.5" fill="GIAY"/>'
+        + '<circle cx="64" cy="66" r="14" fill="none" stroke="MUC" stroke-width="2"/>' + _net("M55 67q4.500-4 9 0t9 0", 2) + _net("M38 17q8-12 22-9M38 17Q30 6 20 8", 3)),
+    "Đồng Tháp": ("Sếu Tràm Chim",
+        _to("M58 40q4-16 14-20l12-3-10 6q-7 5-9 18 0 9-7 15-10 8-24 6L12 76q6-16 16-26 14-12 30-10z")
+        + _to("M34 46Q22 26 6 22q3 6 8 9-5 0-8-1 4 7 11 9-4 1-7 0 9 14 24 14z") + '<circle cx="73" cy="20.500" r="1.500" fill="GIAY"/>' + _khoet("M22 60q12-12 26-12M26 66q12-8 22-10", 1.7)
+        + _net("M40 61l2 27M48 58l-2 30M42 88l6 1M46 88l6 1", 2.4) + _net("M16 92q6-4 12 0t12 0 12 0 12 0 12 0", 2.4) + _net("M82 90Q80 70 86 56M76 90q1-14-3-24", 2)),
+    "An Giang": ("Thốt nốt Bảy Núi",
+        _to("M46 92q3-26 2-50h5q0 26 4 50z") + "".join(f'<g transform="rotate({a} 50 34)">' + _to("M50 34q-7-14-3-27l3 6 1-9 2 9 4-5q3 14-7 26z") + "</g>" for a in range(-115, 116, 33))
+        + '<circle cx="44" cy="43" r="4.500" fill="MUC" stroke="GIAY" stroke-width="1.300"/><circle cx="57" cy="43" r="4.500" fill="MUC" stroke="GIAY" stroke-width="1.300"/><circle cx="50.500" cy="47" r="4.500" fill="MUC" stroke="GIAY" stroke-width="1.300"/>'
+        + _to("M6 92q12-20 24-16l8 10 4 6zM94 92Q84 70 72 74L60 92z")),
+    "Cà Mau": ("Cua Năm Căn",
+        _to("M50 40c20 0 31 9 31 20S68 82 50 82 19 71 19 60s11-20 31-20z") + _khoet("M34 62q16 10 32 0M38 52h.1M62 52h.1", 2.6)
+        + _net("M43 40l-2-7M57 40l2-7", 2.4) + '<circle cx="41" cy="31" r="2.800" fill="MUC"/><circle cx="59" cy="31" r="2.800" fill="MUC"/>'
+        + _net("M26 48Q14 44 16 32M74 48q12-4 10-16", 4) + _to("M17 34Q4 26 12 10q3 8 7 9 1-6 7-9 6 17-9 24zM83 34q13-8 5-24-3 8-7 9-1-6-7-9-6 17 9 24z")
+        + _net("M20 62L8 58 5 66M22 70l-11 2-2 8M28 77l-7 6v7M80 62l12-4 3 8M78 70l11 2 2 8M72 77l7 6v7", 3)),
+}
+STAMP_INKS = {BAC: "#A8322A", TRUNG: "#1F6F6B", NAM: "#34507A"}
+STAMP_RINGS = {
+    BAC: '<circle cx="100" cy="100" r="95" fill="none" stroke="MUC" stroke-width="4"/><circle cx="100" cy="100" r="89" fill="none" stroke="MUC" stroke-width="1.500"/>',
+    TRUNG: '<circle cx="100" cy="100" r="92" fill="none" stroke="MUC" stroke-width="7" stroke-dasharray="0.100 9.630" stroke-linecap="round"/><circle cx="100" cy="100" r="87" fill="none" stroke="MUC" stroke-width="2"/>',
+    NAM: '<circle cx="100" cy="100" r="93" fill="none" stroke="MUC" stroke-width="5" stroke-dasharray="14 5.480"/><circle cx="100" cy="100" r="87.500" fill="none" stroke="MUC" stroke-width="1.500"/>',
+}
+
+
+@st.cache_data(max_entries=400)
+def stamp_uri(province, day=""):
+    """Con dấu của tỉnh; có ngày là dấu đã đóng, không có ngày là chỗ trống màu nhạt."""
+    region = DESTINATIONS[province]["region"]
+    ink = STAMP_INKS[region] if day else "#7F9A96"
+    title = province.upper()
+    size = 19.5 if len(title) < 11 else 17
+    below = datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y") if day else "CHƯA ĐẾN"
+    body = (
+        STAMP_RINGS[region] + '<circle cx="100" cy="100" r="59" fill="none" stroke="MUC" stroke-width="1.500"/>'
+        + '<path id="tren" d="M34.500 100a65.500 65.500 0 01131 0" fill="none"/><path id="duoi" d="M20 100a80 80 0 00160 0" fill="none"/>'
+        + f'<g fill="MUC" font-family="\'Be Vietnam Pro\',\'Segoe UI\',Roboto,Arial,sans-serif" font-weight="700" text-anchor="middle">'
+        f'<text font-size="{size}" letter-spacing="1.500"><textPath href="#tren" startOffset="50%">{title}</textPath></text>'
+        f'<text font-size="15" letter-spacing="2"><textPath href="#duoi" startOffset="50%">{below}</textPath></text>'
+        '<circle cx="27" cy="108" r="2.500"/><circle cx="173" cy="108" r="2.500"/></g>'
+        + f'<g transform="translate(56 57) scale(.88)">{STAMP_ART[province][1]}</g>')
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">{body}</svg>'
+    svg = svg.replace("MUC", ink).replace("GIAY", "#FFFFFF")
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+# ==================== PAGE 5: HỘ CHIẾU ====================
+MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ban_do_tinh.json")
+MEMORY_PAGE = 6  # số kỷ niệm hiện sẵn
+
+# Danh hiệu theo số tỉnh/thành đã đi
+PASSPORT_RANKS = [(34, "Đi khắp Việt Nam"), (25, "Nhà thám hiểm"), (15, "Người mê xê dịch"),
+                  (8, "Phượt thủ"), (3, "Bàn chân đã quen đường"), (1, "Bước chân đầu tiên"), (0, "Sẵn sàng lên đường")]
+
+
+@st.cache_data
+def _read_map(modified):
+    try:
+        with open(MAP_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _pick_from_map():
+    picked = (st.session_state.get("passport_map") or {}).get("selection", {}).get("tinh") or []
+    if picked and picked[0].get("name") in DESTINATIONS:
+        st.session_state["passport_province"] = picked[0]["name"]
+
+
+def _pick_province(province):
+    st.session_state["passport_province"] = province
+
+
+def show_passport_map(stamps, chosen):
+    """Bản đồ 34 tỉnh, thành; bấm vào tỉnh nào thì chọn tỉnh đó."""
+    shapes = _read_map(os.path.getmtime(MAP_FILE) if os.path.exists(MAP_FILE) else 0)
+    if not shapes:
+        st.info("Chưa có tệp ban_do_tinh.json cạnh sd.py nên chưa hiện được bản đồ. Bạn vẫn đóng dấu được ở bên cạnh.")
+        return
+
+    def look(name):
+        day = stamps.get(name)
+        return {"name": name, "fill": STAMP_INKS[DESTINATIONS[name]["region"]] if day else "#C6D6CF",
+                "state": f"Đã đến ngày {datetime.strptime(day, '%Y-%m-%d'):%d/%m/%Y}" if day else "Chưa đến",
+                "line": "#F2B33D" if name == chosen else "#FFFFFF", "wide": 3 if name == chosen else .8}
+
+    # Tỉnh đang chọn vẽ sau cùng để viền không bị tỉnh bên cạnh che
+    provinces = [{"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": p["coordinates"]}, **look(p["name"])}
+                 for p in sorted(shapes["provinces"], key=lambda p: p["name"] == chosen)]
+    islands = [{"lon": i["at"][0], "lat": i["at"][1], **look(i["name"])} for i in shapes["islands"]]
+    labels = []
+    for name, title in (("Đà Nẵng", "Quần đảo Hoàng Sa"), ("Khánh Hòa", "Quần đảo Trường Sa")):
+        dots = [i["at"] for i in shapes["islands"] if i["name"] == name]
+        labels.append({"lon": sum(x for x, _ in dots) / len(dots), "lat": min(y for _, y in dots) - .55, "text": title})
+
+    tips = [alt.Tooltip("name:N", title="Tỉnh/thành"), alt.Tooltip("state:N", title="Trạng thái")]
+    pick = alt.selection_point(name="tinh", fields=["name"], on="click", clear=False)
+    base = dict(fill=alt.Fill("fill:N", scale=None), tooltip=tips)
+    chart = alt.layer(
+        alt.Chart(alt.Data(values=provinces)).mark_geoshape(cursor="pointer").encode(
+            stroke=alt.Stroke("line:N", scale=None), strokeWidth=alt.StrokeWidth("wide:Q", scale=None), **base).add_params(pick),
+        alt.Chart(alt.Data(values=islands)).mark_circle(size=26, opacity=1).encode(
+            longitude="lon:Q", latitude="lat:Q", **base),
+        alt.Chart(alt.Data(values=labels)).mark_text(fontSize=11, color="#4C676A", font="Be Vietnam Pro").encode(
+            longitude="lon:Q", latitude="lat:Q", text="text:N"),
+    ).project(type="identity", reflectY=True).properties(height=640, background="transparent").configure_view(stroke=None)
+    st.altair_chart(chart, use_container_width=True, theme=None, key="passport_map",
+                    on_select=_pick_from_map, selection_mode="tinh")
+
+
+def trip_provinces(trip):
+    """Những tỉnh/thành mà chuyến đi ghé qua, đoán từ điểm đến và các hoạt động."""
+    text = " " + re.sub(r"[^\w]+", " ", _norm(trip.get("destination", ""))) + " "
+    text = re.sub(r" (tp ?)?hcm ", " ho chi minh ", text)
+    found = [name for name, info in DESTINATIONS.items()
+             if any(f" {re.sub(r'[^a-z0-9]+', ' ', _norm(word)).strip()} " in text for word in [name] + info.get("aka", []))]
+    for day, activities in (trip.get("schedule") or {}).items():
+        if trip["start_date"] <= day <= trip["end_date"]:
+            for activity in activities or []:
+                if activity.get("location") in DESTINATIONS and activity["location"] not in found:
+                    found.append(activity["location"])
+    return found
+
+
+def trips_to_stamp(data, stamps):
+    """Các tỉnh trong những chuyến đã đi mà chưa đóng dấu: [(tỉnh, ngày, tên chuyến)]."""
+    waiting = {}
+    for trip in sorted(data.get("trips", []), key=lambda t: t["start_date"]):
+        if trip["start_date"] <= str(date.today()):
+            for province in trip_provinces(trip):
+                if province not in stamps:
+                    waiting.setdefault(province, (province, trip["start_date"], trip["name"]))
+    return list(waiting.values())
+
+
+def _stamp(province, day):
+    passport = load_passport()
+    passport["stamps"][province] = day
+    save_passport(passport)
+    st.session_state["passport_province"] = province
+    st.session_state["passport_new"] = province
+
+
+def _unstamp(province):
+    passport = load_passport()
+    passport["stamps"].pop(province, None)
+    save_passport(passport)
+
+
+def _delete_memory(memory_id):
+    passport = load_passport()
+    gone = [m for m in passport["memories"] if m["id"] == memory_id]
+    passport["memories"] = [m for m in passport["memories"] if m["id"] != memory_id]
+    save_passport(passport)
+    for memory in gone:
+        delete_photos(memory.get("photos", []))
+
+
+def show_province_panel(passport, province):
+    stamps, info = passport["stamps"], DESTINATIONS[province]
+    day = stamps.get(province, "")
+    count = sum(m["province"] == province for m in passport["memories"])
+    fresh = " moi" if st.session_state.pop("passport_new", None) == province else ""
+    show_html(f"""
+    <div class="stamp-page"><img class="{'dong' if day else 'trong'}{fresh}" src="{stamp_uri(province, day)}" alt="Con dấu {province}">
+        <div class="n">{province}</div>
+        <div class="d">{STAMP_ART[province][0]}. {info['region']}.</div></div>
+    """)
+    if day:
+        st.caption(f"Đã đến ngày {datetime.strptime(day, '%Y-%m-%d'):%d/%m/%Y}" + (f", có {count} kỷ niệm." if count else "."))
+        c1, c2 = st.columns(2)
+        c1.button("🔍 Khám phá", key="passport_explore", use_container_width=True, on_click=explore_place, args=(province,))
+        c2.button("Bỏ con dấu", key="passport_unstamp", use_container_width=True, disabled=bool(count),
+                  help="Hãy xóa các kỷ niệm ở tỉnh này trước." if count else None, on_click=_unstamp, args=(province,))
+    else:
+        when = st.date_input("Bạn đến đây ngày nào?", value=date.today(), max_value=date.today(),
+                             min_value=date(1950, 1, 1), format="DD/MM/YYYY", key=f"passport_day_{province}")
+        st.button(f"Đóng dấu {province}", key="passport_stamp", type="primary", use_container_width=True,
+                  on_click=_stamp, args=(province, str(when)))
+
+
+def memory_form(data, passport, province):
+    room = photo_room(passport)
+    with st.expander(f"✍️ Viết kỷ niệm ở {province}", expanded=False):
+        with st.form(f"memory_{province}", clear_on_submit=True):
+            c1, c2, c3 = st.columns(3)
+            place = c1.text_input("Nơi bạn đã ghé", placeholder="Ví dụ: Hội An", max_chars=100)
+            stamped = passport["stamps"].get(province)
+            day = c2.date_input("Ngày", value=date.fromisoformat(stamped) if stamped else date.today(),
+                                min_value=date(1950, 1, 1), max_value=date.today(), format="DD/MM/YYYY")
+            trips = [""] + [t["name"] for t in data.get("trips", []) if t["start_date"] <= str(date.today())]
+            trip = c3.selectbox("Thuộc chuyến đi", list(dict.fromkeys(trips)), format_func=lambda n: n or "Không gắn chuyến nào")
+            text = st.text_area("Vài dòng kỷ niệm", placeholder="Hôm đó trời thế nào, đi với ai, ăn món gì ngon?", max_chars=2000)
+            files = st.file_uploader(f"Ảnh (tối đa {MAX_PHOTOS} ảnh, loại JPG, PNG hoặc WEBP)",
+                                     type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
+            if st.form_submit_button("💾 Lưu kỷ niệm", type="primary"):
+                files = files or []
+                if not text.strip() and not files:
+                    st.error("Bạn viết vài dòng hoặc chọn ít nhất một ảnh nhé.")
+                    return
+                if len(files) > MAX_PHOTOS:
+                    st.error(f"Mỗi kỷ niệm có tối đa {MAX_PHOTOS} ảnh. Bạn chọn lại nhé.")
+                    return
+                if len(files) > room:
+                    st.error(f"Mỗi tài khoản lưu tối đa {MAX_ACCOUNT_PHOTOS} ảnh, bạn còn thêm được {room} ảnh.")
+                    return
+                photos = [shrink_photo(f.getvalue()) for f in files]
+                if None in photos:
+                    st.error("Có tệp không mở được: " + ", ".join(f.name for f, p in zip(files, photos) if p is None))
+                    return
+                try:
+                    ids = [add_photo(photo) for photo in photos]
+                except (StorageError, OSError) as error:
+                    st.error(f"Chưa lưu được ảnh. {error}")
+                    return
+                passport["memories"].append({
+                    "id": str(uuid.uuid4()), "province": province, "place": place.strip(), "date": str(day),
+                    "text": text.strip(), "trip": trip, "photos": ids, "created": datetime.now().isoformat()})
+                if province not in passport["stamps"]:
+                    passport["stamps"][province] = str(day)
+                    st.session_state["passport_new"] = province
+                save_passport(passport)
+                st.rerun()
+
+
+def show_memory(memory):
+    with st.container(border=True, key=f"memory_card_{memory['id']}"):
+        lines = "<br>".join(html.escape(memory.get("text", "")).splitlines())
+        where = memory["province"] + (f", {memory['place']}" if memory.get("place") else "")
+        trip = f" · {html.escape(memory['trip'])}" if memory.get("trip") else ""
+        show_html(f"""
+        <div class="memory"><img src="{stamp_uri(memory['province'], memory['date'])}" alt="">
+            <div><div class="n">{html.escape(where)}</div>
+            <div class="d">{datetime.strptime(memory['date'], '%Y-%m-%d'):%d/%m/%Y}{trip}</div>
+            <div class="t">{lines}</div></div></div>
+        """)
+        photos = [p for p in map(read_photo, memory.get("photos", [])) if p]
+        for start in range(0, len(photos), 3):
+            for col, photo in zip(st.columns(3), photos[start:start + 3]):
+                col.image(photo, use_container_width=True)
+        if len(photos) < len(memory.get("photos", [])):
+            st.caption("Có ảnh chưa mở được.")
+        c1, c2, _ = st.columns([1, 1, 3])
+        with c1.popover("✏️ Sửa", use_container_width=True):
+            place = st.text_input("Nơi bạn đã ghé", memory.get("place", ""), max_chars=100, key=f"m_place_{memory['id']}")
+            text = st.text_area("Kỷ niệm", memory.get("text", ""), max_chars=2000, key=f"m_text_{memory['id']}")
+            if st.button("💾 Lưu", key=f"m_save_{memory['id']}", type="primary"):
+                memory.update(place=place.strip(), text=text.strip())
+                save_passport(load_passport_with(memory))
+                st.rerun()
+        with c2.popover("🗑️ Xóa", use_container_width=True):
+            st.write("Xóa kỷ niệm này cùng ảnh? Xóa rồi không lấy lại được.")
+            st.button("Xóa hẳn", key=f"m_del_{memory['id']}", type="primary", on_click=_delete_memory, args=(memory["id"],))
+
+
+def load_passport_with(memory):
+    """Hộ chiếu mới nhất, thay kỷ niệm cũ bằng bản vừa sửa."""
+    passport = load_passport()
+    passport["memories"] = [memory if m["id"] == memory["id"] else m for m in passport["memories"]]
+    return passport
+
+
+def page_passport(data):
+    passport = load_passport()
+    stamps = {p: d for p, d in passport["stamps"].items() if p in DESTINATIONS}
+    memories = passport["memories"]
+    hero("lang", "Hộ chiếu Việt Nam", "Đi tới đâu, đóng dấu tới đó. Mỗi tỉnh, thành có một con dấu của riêng mình.")
+    guest_notice("con dấu, ảnh và kỷ niệm")
+
+    done = len(stamps)
+    stats_strip([
+        ("Tỉnh, thành đã đến", f"{done}/{len(DESTINATIONS)}"),
+        ("Đã đi được", f"{done / len(DESTINATIONS) * 100:.0f}% Việt Nam"),
+        ("Danh hiệu", next(title for least, title in PASSPORT_RANKS if done >= least)),
+        ("Kỷ niệm", len(memories)),
+    ])
+
+    waiting = trips_to_stamp(data, stamps)
+    if waiting:
+        section_title("Chuyến đã đi, chưa đóng dấu")
+        for row in range(0, min(len(waiting), 6), 3):
+            for col, (province, day, trip) in zip(st.columns(3), waiting[row:row + 3]):
+                col.button(f"Đóng dấu {province}", key=f"wait_{province}", use_container_width=True,
+                           on_click=_stamp, args=(province, day), help=f"Từ chuyến: {trip}")
+
+    if st.session_state.get("passport_province") not in DESTINATIONS:
+        st.session_state["passport_province"] = next(iter(stamps), "Hà Nội")
+    left, right = st.columns([1.35, 1], gap="large")
+    with right:
+        province = st.selectbox("Chọn tỉnh, thành (hoặc bấm trên bản đồ)", list(DESTINATIONS), key="passport_province")
+        show_province_panel(passport, province)
+    with left:
+        show_passport_map(stamps, province)
+        show_html('<div class="legend">' + "".join(
+            f'<span><i style="background:{color}"></i>{region}</span>' for region, color in STAMP_INKS.items())
+            + '<span><i style="background:#C6D6CF"></i>Chưa đến</span></div>')
+    memory_form(data, passport, province)
+
+    section_title("Sổ con dấu")
+    for region, ink in STAMP_INKS.items():
+        names = [p for p, info in DESTINATIONS.items() if info["region"] == region]
+        show_html(f'<div class="stamp-region" style="color:{ink}">{region}: {sum(p in stamps for p in names)}/{len(names)}</div>'
+                  '<div class="stamps">' + "".join(
+                      f'<img class="{"dong" if p in stamps else "trong"}" style="--xoay:{sum(map(ord, p)) % 17 - 8}deg" '
+                      f'src="{stamp_uri(p, stamps.get(p, ""))}" alt="{p}{", đã đến" if p in stamps else ", chưa đến"}" title="{p}: {STAMP_ART[p][0]}">'
+                      for p in names) + "</div>")
+
+    section_title("Kỷ niệm")
+    if not memories:
+        st.info("Chưa có kỷ niệm nào. Bạn chọn một tỉnh rồi bấm \"Viết kỷ niệm\" ở trên nhé.")
+    ordered = sorted(memories, key=lambda m: (m["date"], m.get("created", "")), reverse=True)
+    limit = st.session_state.get("memory_limit", MEMORY_PAGE)
+    for memory in ordered[:limit]:
+        show_memory(memory)
+    if len(ordered) > limit:
+        st.button(f"Xem thêm {len(ordered) - limit} kỷ niệm", key="memory_more",
+                  on_click=lambda: st.session_state.update(memory_limit=limit + MEMORY_PAGE))
+    st.caption("Ranh giới tỉnh, thành trên bản đồ đã được vẽ đơn giản. Dữ liệu: Overture Maps Foundation, © những người đóng góp OpenStreetMap.")
+
+
+# ==================== PAGE 6: TÀI KHOẢN ====================
+def go_to_account():
+    st.session_state["nav_page"] = PAGE_ACCOUNT
+
+
+def guest_notice(what="chuyến đi"):
+    """Nhắc đăng nhập khi dữ liệu chưa được lưu vào tài khoản nào."""
+    if DATABASE_URL and not current_user():
+        c1, c2 = st.columns([4, 1.3], vertical_alignment="center")
+        c1.warning(f"Bạn chưa đăng nhập, nên {what} sẽ mất khi bạn đóng trang này. "
+                   "Đăng nhập xong, những gì bạn vừa làm sẽ được lưu vào tài khoản.")
+        c2.button("👤 Đăng nhập", key="guest_login", use_container_width=True, type="primary", on_click=go_to_account)
+
+
+def _login_forms():
+    tab_in, tab_new, tab_lost = st.tabs(["Đăng nhập", "Đăng ký", "Quên mật khẩu"])
+    with tab_in, st.form("login"):
+        name = st.text_input("Tên đăng nhập", max_chars=30)
+        password = st.text_input("Mật khẩu", type="password")
+        remember = st.checkbox(f"Nhớ tôi trên máy này trong {LOGIN_DAYS} ngày", value=True,
+                               help="Bỏ chọn nếu bạn đang dùng máy của người khác.")
+        if st.form_submit_button("Đăng nhập", type="primary"):
+            user, problem = _verify(name, password, "password")
+            if problem:
+                st.error(problem)
+            else:
+                start_login(user, remember)
+                st.rerun()
+    with tab_new, st.form("register"):
+        name = st.text_input("Chọn tên đăng nhập", max_chars=30, help="3 đến 30 ký tự, không có dấu cách.")
+        password = st.text_input("Mật khẩu (ít nhất 8 ký tự)", type="password")
+        again = st.text_input("Nhập lại mật khẩu", type="password")
+        st.caption("Nên dùng mật khẩu riêng, đừng dùng lại mật khẩu email hay ngân hàng.")
+        if st.form_submit_button("Tạo tài khoản", type="primary"):
+            problem = account_problem(name, password, again)
+            user = None
+            if not problem:
+                user, recovery = register(name, password)
+                problem = None if user else "Tên này đã có người dùng, bạn chọn tên khác nhé."
+            if problem:
+                st.error(problem)
+            else:
+                st.session_state["new_recovery"] = recovery
+                start_login(user, True)
+                st.rerun()
+    with tab_lost, st.form("recover"):
+        st.caption("Dùng mã khôi phục bạn đã cất khi đăng ký.")
+        name = st.text_input("Tên đăng nhập", max_chars=30, key="lost_name")
+        code = st.text_input("Mã khôi phục", max_chars=40)
+        password = st.text_input("Mật khẩu mới (ít nhất 8 ký tự)", type="password")
+        again = st.text_input("Nhập lại mật khẩu mới", type="password")
+        if st.form_submit_button("Đặt mật khẩu mới", type="primary"):
+            problem = password_problem(password, again)
+            if not problem:
+                user, problem = _verify(name, _tidy_recovery(code), "recovery")
+            if problem:
+                st.error(problem)
+            else:
+                st.session_state["new_recovery"] = set_password(user["id"], password, new_recovery=True)
+                start_login(user, True)
+                st.rerun()
+
+
+def _backup_box():
+    section_title("Sao lưu")
+    st.write("Tải chuyến đi, con dấu, kỷ niệm và ảnh về máy trong một tệp. Tệp này cũng dùng để chuyển dữ liệu "
+             "từ máy của bạn lên web, hoặc ngược lại.")
+    c1, c2 = st.columns(2, gap="large")
+    with c1:
+        if st.button("Chuẩn bị tệp sao lưu", use_container_width=True):
+            st.session_state["backup"] = make_backup()
+        if st.session_state.get("backup"):
+            st.download_button("⬇️ Tải tệp sao lưu", st.session_state["backup"],
+                               file_name=f"travel_planner_{date.today():%Y-%m-%d}.zip", mime="application/zip",
+                               use_container_width=True, type="primary")
+    with c2, st.form("restore", clear_on_submit=True):
+        file = st.file_uploader("Chọn tệp sao lưu (.zip)", type=["zip"])
+        if st.form_submit_button("Đưa dữ liệu vào đây") and file:
+            try:
+                trips, stamps, memories = restore_backup(file)
+                st.success(f"Đã thêm {trips} chuyến đi, {stamps} con dấu và {memories} kỷ niệm. Những gì có sẵn vẫn giữ nguyên.")
+            except (ValueError, StorageError) as error:
+                st.error(str(error))
+
+
+def page_account():
+    user = current_user()
+    hero("cau", "Tài khoản", f"Xin chào {html.escape(user['name'])}. Dữ liệu của bạn được lưu trong tài khoản này."
+         if user else "Đăng ký một lần, lần sau vào lại vẫn còn chuyến đi và kỷ niệm của mình.")
+    if st.session_state.get("new_recovery"):
+        st.success("Xong rồi! Đây là mã khôi phục của bạn, chỉ hiện một lần này. "
+                   "Hãy chụp lại hoặc chép ra giấy, vì quên mật khẩu mà không có mã thì không lấy lại được tài khoản.")
+        st.code(st.session_state["new_recovery"], language=None)
+        st.button("Tôi đã cất mã", on_click=lambda: st.session_state.pop("new_recovery", None))
+    if not DATABASE_URL:
+        st.info("Phần đăng ký chưa được bật ở đây, nên mọi thứ đang lưu trong tệp cạnh ứng dụng. "
+                "Nếu đây là máy của bạn thì bạn cứ dùng bình thường. Nếu đây là trang web nhiều người vào "
+                "thì ai mở link cũng thấy chung dữ liệu, bạn đừng lưu ảnh riêng tư.")
+    elif not user:
+        try:
+            _login_forms()
+        except StorageError as error:
+            st.error(str(error))
+        return
+    else:
+        st.button("Đăng xuất", key="logout", on_click=end_login)
+        with st.expander("🔑 Đổi mật khẩu"), st.form("change_password", clear_on_submit=True):
+            old = st.text_input("Mật khẩu đang dùng", type="password")
+            new = st.text_input("Mật khẩu mới (ít nhất 8 ký tự)", type="password")
+            again = st.text_input("Nhập lại mật khẩu mới", type="password")
+            if st.form_submit_button("Đổi mật khẩu", type="primary"):
+                try:
+                    problem = password_problem(new, again) or _verify(user["name"], old, "password")[1]
+                    if not problem:
+                        set_password(user["id"], new)
+                except StorageError as error:
+                    problem = str(error)
+                if problem:
+                    st.error(problem)
+                else:
+                    st.success("Đã đổi mật khẩu. Lần sau mở trang, máy nào cũng cần đăng nhập lại.")
+        with st.expander("🗑️ Xóa tài khoản"), st.form("delete_account"):
+            st.write("Xóa tài khoản sẽ xóa hết chuyến đi, con dấu, kỷ niệm và ảnh. Xóa rồi không lấy lại được.")
+            password = st.text_input("Mật khẩu", type="password", key="delete_password")
+            sure = st.checkbox("Tôi muốn xóa hết")
+            if st.form_submit_button("Xóa tài khoản"):
+                try:
+                    problem = (None if sure else "Bạn đánh dấu vào ô xác nhận trước nhé.") or _verify(user["name"], password, "password")[1]
+                    if not problem:
+                        with _db() as conn:
+                            conn.execute("DELETE FROM tp_users WHERE id = %s", (user["id"],))
+                except StorageError as error:
+                    problem = str(error)
+                if problem:
+                    st.error(problem)
+                else:
+                    end_login(leave=False)
+                    st.rerun()
+    _backup_box()
 
 
 # ==================== MAIN APP ====================
 
-data = load_data()
+resume_login()
+try:
+    data = load_data()
+    load_passport()
+except StorageError as error:
+    st.error(str(error))
+    st.button("Thử lại")
+    st.stop()
 
 # Giao diện điều hướng
 st.markdown(APP_CSS + scene_css(), unsafe_allow_html=True)
@@ -4804,10 +5959,18 @@ page = st.sidebar.radio(
         "🏠 Trang chủ",
         "🔍 Khám phá địa điểm",
         "📋 Chuyến đi của tôi",
-        "📅 Lập lịch trình"
+        "📅 Lập lịch trình",
+        "🛂 Hộ chiếu Việt Nam",
+        PAGE_ACCOUNT
     ],
     key="nav_page"
 )
+if DATABASE_URL:
+    st.sidebar.caption(f"Đang đăng nhập: {html.escape(current_user()['name'])}" if current_user() else "Bạn chưa đăng nhập.")
+if st.session_state.get("save_error"):
+    st.error(f"Thay đổi gần nhất CHƯA được lưu. {st.session_state['save_error']}")
+if st.session_state.get("save_notice"):
+    st.warning(st.session_state.pop("save_notice"))
 
 if page == "🏠 Trang chủ":
     page_home(data)
@@ -4820,3 +5983,11 @@ elif page == "📋 Chuyến đi của tôi":
 
 elif page == "📅 Lập lịch trình":
     page_schedule(data)
+
+elif page == "🛂 Hộ chiếu Việt Nam":
+    page_passport(data)
+
+elif page == PAGE_ACCOUNT:
+    page_account()
+
+cookie_frame()
