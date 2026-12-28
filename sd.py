@@ -35,7 +35,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from io import BytesIO
 from urllib.parse import urlencode
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -2513,6 +2513,11 @@ APP_CSS = """
 .activity-info { font-size: 14px; color: var(--chu-phu); margin-top: 2px; }
 .leg { font-size: 13px; color: var(--chu-phu); margin-top: 12px; }
 .leg a { color: var(--bien); font-weight: 600; white-space: nowrap; }
+.tix { display: grid; grid-template-columns: 1fr 1.3fr auto; gap: 4px 14px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--vien); }
+.tix b { display: block; font-size: 15px; color: var(--chu); font-variant-numeric: tabular-nums; }
+.tix small { display: block; font-size: 13px; color: var(--chu-phu); }
+.tix .price { text-align: right; max-width: 150px; }
+.tix .price b { color: var(--den-long); }
 .leg .late { color: var(--den-long); font-weight: 600; margin-top: 2px; }
 .activity-note { font-size: 14px; color: #6B4A08; background: #FDF3DA; padding: 8px 12px; border-radius: 8px; margin-top: 8px; overflow-wrap: anywhere; }
 
@@ -3176,12 +3181,34 @@ def trip_ticket_html(trip):
     """
 
 
+TICKET_SLOTS = {
+    "go_flight": ("✈️", "Chiều đi"), "go_bus": ("🚌", "Chiều đi"),
+    "back_flight": ("✈️", "Chiều về"), "back_bus": ("🚌", "Chiều về"),
+    "own_flight": ("✈️", "Giá vé máy bay"), "own_bus": ("🚌", "Giá vé xe"),  # giá người dùng tự nhập
+}
+
+
+def trip_tickets(trip):
+    """Vé đã chọn của chuyến: {ô vé: thông tin}. Mỗi chiều có tối đa một vé máy bay và một vé xe,
+    thêm hai ô giá tự nhập."""
+    saved = trip.get("tickets")
+    if not isinstance(saved, dict):
+        return {}
+    return {slot: saved[slot] for slot in TICKET_SLOTS
+            if isinstance(saved.get(slot), dict) and isinstance(saved[slot].get("price_per_person"), int)}
+
+
+def ticket_cost(trip):
+    """Tiền vé đã chọn cho mỗi người."""
+    return sum(ticket["price_per_person"] for ticket in trip_tickets(trip).values())
+
+
 def trip_planned_cost(trip):
-    """Tổng chi phí các hoạt động trong những ngày đi, tính cho cả nhóm."""
+    """Tổng chi phí vé đã chọn và các hoạt động trong những ngày đi, tính cho cả nhóm."""
     s, e = _trip_dates(trip)
     members = int(trip.get("members", 1) or 1)
     schedule = trip.get("schedule") or {}
-    return members * sum(
+    return members * ticket_cost(trip) + members * sum(
         int(activity.get("price_per_person", 0) or 0)
         for day, activities in schedule.items()
         if str(s) <= day <= str(e)
@@ -4096,7 +4123,8 @@ def create_schedule_pdf(trip, days):
         return int(activity.get("price_per_person", 0) or 0) * members
 
     day_cost = {day: sum(map(cost, plan[day])) for day in days}
-    total = sum(day_cost.values())
+    tickets = ticket_cost(trip) * members
+    total = sum(day_cost.values()) + tickets
     count = sum(len(items) for items in plan.values())
     remaining = budget - total
 
@@ -4174,6 +4202,8 @@ def create_schedule_pdf(trip, days):
             Paragraph(str(len(plan[day])), number),
             Paragraph(_pdf_money(day_cost[day]), number),
         ])
+    if tickets:
+        rows.append([Paragraph("Vé đi lại", body), "", "", "", Paragraph(_pdf_money(tickets), number)])
     rows.append([Paragraph("Tổng", body_bold), "", "",
                  Paragraph(str(count), number_bold), Paragraph(_pdf_money(total), number_bold)])
     story.append(make_table(rows, (.14, .31, .13, .18, .24), total_row))
@@ -4227,6 +4257,7 @@ def create_schedule_pdf(trip, days):
     # ---------- 3. Chi phí ----------
     groups = [(label, sum(cost(a) for items in plan.values() for a in items if a.get("category") == key))
               for key, (_, label, _, _) in EXPLORE_CATS.items()]
+    groups.insert(0, ("Vé đi lại", tickets))
     groups.append(("Khác", total - sum(amount for _, amount in groups)))
 
     rows = [[Paragraph("Khoản", head), Paragraph("Tỉ lệ", head_right),
@@ -4965,6 +4996,477 @@ def page_suggest(data, trip, days):
                 "Bạn xem, đổi hoặc bỏ chỗ nào không thích rồi mới lưu.")
 
 
+# ==================== VÉ TỪ CHỖ BẠN ====================
+# Vé máy bay: giờ bay, giá và chỗ bán lấy từ Google Flights qua dịch vụ SerpApi, cần khóa SERPAPI_KEY
+# trong Secrets (không ghi khóa vào tệp này). Không có khóa hoặc lỗi thì chỉ mở trang tìm vé, không đoán số.
+# Vé xe: Vexere không cho ứng dụng ngoài đọc số ghế, nên chỉ mở đúng trang của tuyến để xem trực tiếp.
+FLIGHT_URL = "https://serpapi.com/search.json"
+FLIGHT_SEARCHES = 20   # số lần tra vé trong một lượt mở trang, vì gói miễn phí có hạn mức mỗi tháng
+
+# Sân bay có chuyến bay thường lệ. Long Thành chưa có vì đã lùi ngày khai thác (tin tháng 12/2026).
+AIRPORTS = {
+    "HAN": ("Nội Bài", 21.221, 105.807), "HPH": ("Cát Bi", 20.819, 106.725), "VDO": ("Vân Đồn", 21.118, 107.414),
+    "DIN": ("Điện Biên", 21.397, 103.008), "THD": ("Thọ Xuân", 19.902, 105.468), "VII": ("Vinh", 18.738, 105.671),
+    "VDH": ("Đồng Hới", 17.515, 106.591), "HUI": ("Phú Bài", 16.402, 107.703), "DAD": ("Đà Nẵng", 16.044, 108.199),
+    "VCL": ("Chu Lai", 15.403, 108.706), "PXU": ("Pleiku", 14.005, 108.017), "UIH": ("Phù Cát", 13.955, 109.042),
+    "TBB": ("Tuy Hòa", 13.050, 109.334), "CXR": ("Cam Ranh", 11.998, 109.219), "BMV": ("Buôn Ma Thuột", 12.668, 108.120),
+    "DLI": ("Liên Khương", 11.750, 108.367), "SGN": ("Tân Sơn Nhất", 10.819, 106.652), "VCA": ("Cần Thơ", 10.085, 105.712),
+    "PQC": ("Phú Quốc", 10.170, 103.993), "VCS": ("Côn Đảo", 8.732, 106.633), "VKG": ("Rạch Giá", 9.958, 105.132),
+    "CAH": ("Cà Mau", 9.178, 105.178),
+}
+# Trang bán vé chính thức của hãng, dò theo tên hãng mà Google Flights trả về
+AIRLINE_SITES = {
+    "vietnam airlines": "https://www.vietnamairlines.com/", "vietjet": "https://www.vietjetair.com/",
+    "bamboo": "https://www.bambooairways.com/", "vietravel": "https://www.vietravelairlines.com/",
+}
+BIG_AIRPORTS = ("HAN", "DAD", "SGN")
+
+# Tỉnh trên Vexere (theo 63 tỉnh cũ): mã, tên trong đường link, các nơi thuộc tỉnh đó
+BUS_PROVINCES = {
+    1: ("an-giang", "An Giang, Long Xuyên, Châu Đốc, Tịnh Biên"), 2: ("ba-ria-vung-tau", "Bà Rịa, Vũng Tàu, Hồ Tràm"),
+    3: ("bac-giang", "Bắc Giang, Lục Ngạn"), 4: ("bac-kan", "Bắc Kạn, Ba Bể"), 5: ("bac-lieu", "Bạc Liêu"),
+    6: ("bac-ninh", "Bắc Ninh"), 7: ("ben-tre", "Bến Tre"), 8: ("binh-dinh", "Bình Định, Quy Nhơn"),
+    9: ("binh-duong", "Bình Dương"), 10: ("binh-phuoc", "Bình Phước, Đồng Xoài, Bù Gia Mập"),
+    11: ("binh-thuan", "Bình Thuận, Phan Thiết, Mũi Né, La Gi"), 12: ("ca-mau", "Cà Mau, Đất Mũi, U Minh, Năm Căn"),
+    13: ("can-tho", "Cần Thơ"), 14: ("cao-bang", "Cao Bằng, Bản Giốc, Pác Bó"), 15: ("da-nang", "Đà Nẵng, Bà Nà"),
+    16: ("dak-lak", "Đắk Lắk, Buôn Ma Thuột, Hồ Lắk, Buôn Đôn"), 17: ("dak-nong", "Đắk Nông, Gia Nghĩa, Tà Đùng"),
+    18: ("dien-bien", "Điện Biên"), 19: ("dong-nai", "Đồng Nai, Biên Hòa, Cát Tiên, Long Khánh"),
+    20: ("dong-thap", "Cao Lãnh, Sa Đéc, Tràm Chim"), 21: ("gia-lai", "Gia Lai, Pleiku"),
+    22: ("ha-giang", "Hà Giang, Đồng Văn, Mèo Vạc, Quản Bạ, Hoàng Su Phì"), 23: ("ha-nam", "Hà Nam, Phủ Lý, Tam Chúc"),
+    24: ("ha-noi", "Hà Nội"), 25: ("ha-tinh", "Hà Tĩnh, Thiên Cầm"), 26: ("hai-duong", "Hải Dương"),
+    27: ("hai-phong", "Hải Phòng, Đồ Sơn"), 28: ("hau-giang", "Hậu Giang, Vị Thanh"),
+    29: ("sai-gon", "Hồ Chí Minh, Sài Gòn, HCM, TPHCM, Cần Giờ, Củ Chi"), 30: ("hoa-binh", "Hòa Bình, Mai Châu, Kim Bôi"),
+    31: ("hung-yen", "Hưng Yên"), 32: ("khanh-hoa", "Khánh Hòa, Nha Trang, Cam Ranh"),
+    33: ("kien-giang", "Kiên Giang, Rạch Giá, Hà Tiên"), 34: ("kon-tum", "Kon Tum, Măng Đen"),
+    35: ("lai-chau", "Lai Châu, Sìn Hồ, Phong Thổ"), 36: ("lam-dong", "Lâm Đồng, Đà Lạt, Bảo Lộc"),
+    37: ("lang-son", "Lạng Sơn, Mẫu Sơn, Bắc Sơn"), 38: ("lao-cai", "Lào Cai, Sa Pa, Sapa, Bắc Hà, Y Tý"),
+    39: ("long-an", "Long An, Tân An, Mộc Hóa"), 40: ("nam-dinh", "Nam Định"),
+    41: ("nghe-an", "Nghệ An, Vinh, Cửa Lò, Con Cuông, Kỳ Sơn"),
+    42: ("ninh-binh", "Ninh Bình, Tràng An, Tam Cốc, Cúc Phương"), 43: ("ninh-thuan", "Ninh Thuận, Phan Rang, Vĩnh Hy"),
+    44: ("phu-tho", "Phú Thọ, Việt Trì"), 45: ("phu-yen", "Phú Yên, Tuy Hòa, Sông Cầu"),
+    46: ("quang-binh", "Quảng Bình, Đồng Hới, Phong Nha"), 47: ("quang-nam", "Quảng Nam, Tam Kỳ, Hội An, Mỹ Sơn"),
+    48: ("quang-ngai", "Quảng Ngãi, Sa Huỳnh"),
+    49: ("quang-ninh", "Quảng Ninh, Hạ Long, Vân Đồn, Móng Cái, Yên Tử, Cẩm Phả, Bình Liêu"),
+    50: ("quang-tri", "Quảng Trị, Đông Hà, Khe Sanh"), 51: ("soc-trang", "Sóc Trăng"),
+    52: ("son-la", "Sơn La, Mộc Châu, Tà Xùa, Quỳnh Nhai"), 53: ("tay-ninh", "Tây Ninh, Núi Bà Đen"),
+    54: ("thai-binh", "Thái Bình"), 55: ("thai-nguyen", "Thái Nguyên"), 56: ("thanh-hoa", "Thanh Hóa, Sầm Sơn, Pù Luông"),
+    57: ("thua-thien-hue", "Huế, Lăng Cô, Bạch Mã, A Lưới"), 58: ("tien-giang", "Tiền Giang, Mỹ Tho, Đồng Tháp, Cái Bè, Gò Công"),
+    59: ("tra-vinh", "Trà Vinh"), 60: ("tuyen-quang", "Tuyên Quang, Na Hang"), 61: ("vinh-long", "Vĩnh Long"),
+    62: ("vinh-phuc", "Vĩnh Phúc, Vĩnh Yên, Tam Đảo"), 63: ("yen-bai", "Yên Bái, Mù Cang Chải, Nghĩa Lộ, Tú Lệ"),
+}
+BUS_PROVINCE_OF = {town: code for code, (_, towns) in BUS_PROVINCES.items() for town in towns.split(", ")}
+# Vài nơi Vexere có trang riêng, đúng hơn trang cả tỉnh
+BUS_TOWNS = {
+    "Đà Lạt": ("2399", "da-lat-lam-dong"), "Nha Trang": ("2359", "nha-trang-khanh-hoa"),
+    "Vũng Tàu": ("213", "vung-tau-ba-ria-vung-tau"), "Phan Thiết": ("296", "phan-thiet-binh-thuan"),
+    "Buôn Ma Thuột": ("2143", "buon-ma-thuot-dak-lak"), "Sa Pa": ("2424", "sa-pa-lao-cai"),
+    "Mộc Châu": ("2585", "moc-chau-son-la"), "Vinh": ("2470", "vinh-nghe-an"),
+    "Pleiku": ("2213", "pleiku-gia-lai"), "Rạch Giá": ("2432", "rach-gia-kien-giang"),
+}
+# Đảo không có xe khách tới: đi xe đến nơi có tàu
+ISLAND_PORTS = {
+    "Phú Quốc": "Rạch Giá", "Nam Du": "Rạch Giá", "Côn Đảo": "Vũng Tàu", "Phú Quý": "Phan Thiết",
+    "Lý Sơn": "Quảng Ngãi", "Cù Lao Chàm": "Hội An", "Cồn Cỏ": "Đông Hà", "Cô Tô": "Vân Đồn",
+    "Quan Lạn": "Vân Đồn", "Cát Bà": "Hải Phòng",
+}
+
+# Nút hỏi vị trí chạy trong trình duyệt; chỉ hỏi khi người dùng bấm
+LOCATE_PAGE = """<!DOCTYPE html><html lang="vi"><meta charset="utf-8"><style>
+body { margin: 0; font-family: "Source Sans Pro", "Source Sans", sans-serif; color: #4C6468; }
+button { width: 100%; height: 42px; border: 1px solid #1F6F6B; border-radius: 10px; background: #fff; color: #1F6F6B;
+  font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; }
+button:hover, button:focus-visible { background: #E6F0EB; } button:disabled { opacity: .6; cursor: default; }
+p { margin: 6px 0 0; font-size: 13px; line-height: 1.35; }</style>
+<button id="go">📍 Lấy vị trí của tôi</button><p id="note" role="status"></p><script>
+const send = (type, data) => parent.postMessage({isStreamlitMessage: true, type: "streamlit:" + type, ...data}, "*");
+const go = document.getElementById("go"), note = document.getElementById("note");
+const say = text => { note.textContent = text; send("setFrameHeight", {height: document.body.scrollHeight + 4}); };
+send("componentReady", {apiVersion: 1}); say("");
+new ResizeObserver(() => send("setFrameHeight", {height: document.body.scrollHeight + 4})).observe(document.body);
+go.onclick = () => {
+  const other = " Bạn chọn nơi đang ở trong ô bên cạnh nhé.";
+  if (!navigator.geolocation) return say("Trình duyệt này không hỗ trợ lấy vị trí." + other);
+  go.disabled = true; say("Trình duyệt sẽ hỏi, bạn bấm Cho phép.");
+  navigator.geolocation.getCurrentPosition(at => {
+    go.disabled = false; say("");
+    send("setComponentValue", {dataType: "json", value: {lat: at.coords.latitude, lon: at.coords.longitude, at: Date.now()}});
+  }, error => {
+    go.disabled = false;
+    say((error.code === 1 ? "Trình duyệt đang chặn vị trí." : "Chưa lấy được vị trí.") + other);
+  }, {timeout: 15000, maximumAge: 300000});
+};
+</script></html>"""
+
+
+@st.cache_resource
+def _locate_button():
+    import streamlit.components.v1 as components
+    folder = tempfile.mkdtemp(prefix="vi_tri_")
+    with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
+        f.write(LOCATE_PAGE)
+    return components.declare_component("lay_vi_tri", path=folder)
+
+
+def _flight_key():
+    try:
+        return str(st.secrets.get("SERPAPI_KEY", "")).strip()
+    except Exception:  # máy không có tệp secrets.toml
+        return ""
+
+
+def _now_vn():
+    return datetime.now(timezone(timedelta(hours=7)))
+
+
+def airports_near(point, reach=130):
+    """Sân bay trong tầm reach km của một nơi: gần nhất, thêm sân bay lớn nếu cũng gần; [] nếu không có."""
+    island = _island(point)
+    away = {}
+    for code, (_, lat, lon) in AIRPORTS.items():
+        ground = _island((lat, lon))
+        if ground is None or ground == island:  # sân bay trên đảo chỉ dành cho người ở đảo đó
+            away[code] = distance_km(point, (lat, lon))
+    own = [code for code in away if island is not None and _island(AIRPORTS[code][1:]) == island]
+    if own:
+        return own
+    first = min(away, key=away.get)
+    if away[first] > 130:  # đằng nào cũng đi xe xa thì bay tới sân bay lớn, nhiều chuyến hơn
+        first = min((code for code in BIG_AIRPORTS), key=away.get)
+        return [first] if away[first] <= reach else []
+    return [code for code in sorted(away, key=away.get)
+            if away[code] <= reach and (code == first or code in BIG_AIRPORTS)]
+
+
+def flights_page(origins, targets, day, back=""):
+    """Link Google Flights mở sẵn chặng và ngày bay: một chiều, hoặc khứ hồi nếu có ngày về."""
+    return "https://www.google.com/travel/flights?" + urlencode({
+        "q": f"Flights from {origins[0]} to {targets[0]} on {day} " + (f"through {back}" if back else "oneway"), "hl": "vi", "gl": "VN", "curr": "VND"})
+
+
+def read_flights(reply, origins, targets, day):
+    """Lấy các chuyến đúng chặng, đúng ngày từ kết quả tra; dòng nào thiếu thông tin thì bỏ."""
+    rows = []
+    for offer in (reply.get("best_flights") or []) + (reply.get("other_flights") or []):
+        try:
+            legs = offer["flights"]
+            start, end = legs[0]["departure_airport"], legs[-1]["arrival_airport"]
+            leave = datetime.strptime(start["time"], "%Y-%m-%d %H:%M")
+            land = datetime.strptime(end["time"], "%Y-%m-%d %H:%M")
+            row = {
+                "from": start["id"], "to": end["id"], "leave": leave, "land": land,
+                "airline": ", ".join(dict.fromkeys(leg["airline"] for leg in legs)),
+                "number": ", ".join(str(leg.get("flight_number", "")) for leg in legs),
+                "stops": [leg["arrival_airport"]["id"] for leg in legs[:-1]],
+                "price": offer.get("price") if isinstance(offer.get("price"), (int, float)) else None,
+            }
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if row["from"] in origins and row["to"] in targets and str(leave.date()) == day and row not in rows:
+            rows.append(row)
+    return sorted(rows, key=lambda r: (r["price"] is None, r["price"] or 0, r["leave"]))
+
+
+def search_flights(origins, targets, day, people, secret):
+    """Tra vé ngay lúc này. Trả về {"rows", "link", "error"}; không bao giờ kèm khóa trong lời báo lỗi."""
+    failed = {"rows": [], "link": "", "error": "Chưa tra được vé, có thể mạng đang chậm. Bạn thử lại sau ít phút nhé."}
+    try:
+        reply = requests.get(FLIGHT_URL, timeout=90, params={
+            "engine": "google_flights", "type": 2, "departure_id": ",".join(origins), "arrival_id": ",".join(targets),
+            "outbound_date": day, "adults": people, "currency": "VND", "hl": "vi", "gl": "vn",
+            # Lấy số liệu mới và giống trang Google Flights, chấp nhận chậm hơn
+            "deep_search": "true", "no_cache": "true", "api_key": secret})
+        body = reply.json()
+    except (requests.RequestException, ValueError):
+        return failed
+    if not isinstance(body, dict):
+        return failed
+    problem = str(body.get("error", ""))
+    if reply.status_code == 401:
+        return {**failed, "error": "Khóa SERPAPI_KEY chưa đúng. Hãy chép lại khóa từ trang SerpApi vào Secrets."}
+    if reply.status_code == 429:
+        return {**failed, "error": "Đã hết lượt tra vé của gói SerpApi. Bạn xem trực tiếp trên Google Flights nhé."}
+    if reply.status_code != 200 or (problem and "any results" not in problem):
+        return failed
+    link = str((body.get("search_metadata") or {}).get("google_flights_url", ""))
+    return {"rows": read_flights(body, origins, targets, day), "error": "",
+            "link": link if link.startswith("https://www.google.com/") else ""}
+
+
+def choose_ticket(data, trip, slot, ticket):
+    trip["tickets"] = {**trip_tickets(trip), slot: ticket}
+    save_data(data)
+
+
+def remove_ticket(data, trip, slot):
+    trip["tickets"] = {k: v for k, v in trip_tickets(trip).items() if k != slot}
+    save_data(data)
+
+
+def show_chosen_tickets(data, trip):
+    """Vé đã chọn, đang được cộng vào chi phí dự kiến."""
+    chosen = {slot: ticket for slot, ticket in trip_tickets(trip).items() if not slot.startswith("own_")}
+    if not chosen:
+        return
+    members = int(trip.get("members", 1) or 1)
+    st.markdown("**🎫 Vé đã chọn**")
+    for slot, ticket in chosen.items():
+        icon, way = TICKET_SLOTS[slot]
+        day = str(ticket.get("day", ""))
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        with c1:
+            when = f"{date.fromisoformat(day):%d/%m/%Y}" if _is_day(day) else ""
+            show_html(f'<div class="tix"><div><b>{icon} {way} {when}</b><small>{html.escape(str(ticket.get("route", "")))}</small></div>'
+                      f'<div><b>{html.escape(str(ticket.get("title", "")))}</b><small>{html.escape(str(ticket.get("note", "")))}</small></div>'
+                      f'<div class="price"><b>{ticket["price_per_person"]:,.0f} đ</b><small>mỗi người</small></div></div>')
+        with c2:
+            links = [link for link in (ticket.get("site"), ticket.get("page"))
+                     if isinstance(link, str) and link.startswith("https://")]
+            if links:
+                st.link_button("Mua vé", links[0], type="primary", use_container_width=True)
+            st.button("Bỏ vé", key=f"drop_{slot}_{trip['id']}", use_container_width=True,
+                      on_click=remove_ticket, args=(data, trip, slot))
+        planned = trip["start_date" if slot.startswith("go") else "end_date"]
+        if day != planned and planned >= str(_now_vn().date()):
+            st.warning(f"Vé {way.lower()} này là của ngày {when or 'khác'}, còn chuyến ghi ngày "
+                       f"{date.fromisoformat(planned):%d/%m/%Y}. Nếu bạn không cố ý thì hãy chọn lại vé.")
+    st.caption("Bấm Mua vé để sang trang bán vé, nhớ chọn lại đúng chặng, ngày và giờ.")
+
+
+def save_own_price(data, trip, slot):
+    price = st.session_state.get(f"{slot}_{trip['id']}")
+    if price:
+        choose_ticket(data, trip, slot, {"price_per_person": int(price)})
+    else:
+        remove_ticket(data, trip, slot)
+
+
+def show_ticket_prices(data, trip):
+    """Hai ô để tự nhập giá vé đã mua; nhập xong là cộng vào chi phí dự kiến."""
+    saved = trip_tickets(trip)
+    for (slot, box) in zip(("own_flight", "own_bus"), st.columns(2)):
+        icon, label = TICKET_SLOTS[slot]
+        # Giá đã lưu đặt qua session_state, vì nếu đặt làm giá trị mặc định thì người dùng không xóa trống ô được
+        if f"{slot}_{trip['id']}" not in st.session_state:
+            st.session_state[f"{slot}_{trip['id']}"] = saved[slot]["price_per_person"] if slot in saved else None
+        with box:
+            st.number_input(f"{icon} {label} mỗi người (đ)", min_value=0, step=50_000, key=f"{slot}_{trip['id']}",
+                            value=None, placeholder="Tự nhập giá",
+                            on_change=save_own_price, args=(data, trip, slot),
+                            help="Đi khứ hồi thì nhập tổng tiền cả chiều đi và chiều về. Xóa số để bỏ ra khỏi chi phí.")
+    each, members = ticket_cost(trip), int(trip.get("members", 1) or 1)
+    if each:
+        st.caption(f"Đã cộng tiền vé vào chi phí dự kiến: {each:,.0f} đ mỗi người"
+                   + (f", {each * members:,.0f} đ cho {members} người." if members > 1 else "."))
+    else:
+        st.caption("Nhập giá vé rồi bấm Enter, ứng dụng sẽ cộng vào chi phí dự kiến. Đi khứ hồi thì nhập tổng cả hai chiều.")
+
+
+def flight_row_html(row, people):
+    later = (row["land"].date() - row["leave"].date()).days
+    stops = f"Dừng ở {', '.join(row['stops'])}" if row["stops"] else "Bay thẳng"
+    if row["price"] is None:
+        price = "<small>Google chưa có giá, chưa chắc còn vé</small>"
+    else:
+        price = (f"<b>{row['price'] / people:,.0f} đ</b><small>mỗi người"
+                 + (f", {row['price']:,.0f} đ cho {people} người" if people > 1 else "") + "</small>")
+    return (f'<div class="tix"><div><b>{row["leave"]:%H:%M} – {row["land"]:%H:%M}'
+            f'{f" (+{later} ngày)" if later else ""}</b><small>{html.escape(row["from"])} đến {html.escape(row["to"])}</small></div>'
+            f'<div><b>{html.escape(row["airline"])}</b><small>{html.escape(row["number"])}. {html.escape(stops)}</small></div>'
+            f'<div class="price">{price}</div></div>')
+
+
+def airline_site(name):
+    """Trang của hãng nếu cả hành trình bay cùng một hãng đã biết, không thì để trống."""
+    found = {site for word, site in AIRLINE_SITES.items() if word in name.lower()}
+    return found.pop() if len(found) == 1 and "," not in name else ""
+
+
+def run_flight_searches(keys):
+    """Tra vé cho một hoặc hai chiều rồi vẽ lại trang."""
+    if st.session_state.get("flight_count", 0) + len(keys) > FLIGHT_SEARCHES:
+        st.warning("Bạn đã tra khá nhiều lần. Hãy xem tiếp trực tiếp trên Google Flights nhé.")
+        return
+    st.session_state.flight_count = st.session_state.get("flight_count", 0) + len(keys)
+    with st.spinner("Đang tra vé, có thể mất nửa phút..."), ThreadPoolExecutor(max_workers=2) as pool:
+        secret = _flight_key()
+        results = list(pool.map(lambda key: search_flights(*key, secret), keys))
+    for key, result in zip(keys, results):
+        st.session_state.setdefault("flights", {})[key] = {**result, "at": _now_vn()}
+    st.rerun()
+
+
+def show_flights(data, trip, slot, origins, targets, day, a, b):
+    """Các chuyến bay tra được của một chiều, từ a đến b; chọn chuyến nào thì giá chuyến đó được cộng vào chi phí."""
+    members = int(trip.get("members", 1) or 1)
+    people = min(members, 9)  # Google Flights chỉ tra tối đa 9 người một lần
+    key = (tuple(origins), tuple(targets), day, people)
+    found = st.session_state.get("flights", {})
+    if key not in found:
+        return
+    word = "Chiều đi" if slot.startswith("go") else "Chiều về"
+    st.markdown(f"**{word}: {a} đến {b}, {date.fromisoformat(day):%d/%m/%Y}**")
+    result = found.get(key)
+    page = result.get("link") or flights_page(origins, targets, day)
+    minutes = int((_now_vn() - result["at"]).total_seconds() // 60)
+    if result["error"]:
+        st.warning(result["error"])
+    else:
+        priced = [row for row in result["rows"] if row["price"] is not None]
+        if priced:
+            for number, row in enumerate(priced[:6]):
+                c1, c2 = st.columns([5, 1], vertical_alignment="center")
+                with c1:
+                    show_html(flight_row_html(row, people))
+                with c2:
+                    st.button("Chọn", key=f"take_{slot}_{number}", disabled=minutes >= 15, use_container_width=True,
+                              on_click=choose_ticket, args=(data, trip, slot, {
+                                  "day": day, "route": f"{row['from']} đến {row['to']}, {row['leave']:%H:%M} – {row['land']:%H:%M}",
+                                  "title": row["airline"], "page": page, "site": airline_site(row["airline"]), "price_per_person": round(row["price"] / people),
+                                  "note": f"{row['number']}. Giá lúc {result['at']:%H:%M ngày %d/%m}"}))
+        elif result["rows"]:
+            show_html("".join(flight_row_html(row, people) for row in result["rows"][:3]))
+        else:
+            st.info("Google Flights không trả về chuyến nào cho ngày này. Có thể đã hết vé, chưa mở bán "
+                    "hoặc không có chuyến; hãy bấm nút dưới để xem lại cho chắc.")
+        old = " Kết quả đã cũ, hãy bấm tra lại rồi mới chọn vé." if minutes >= 15 else ""
+        more = f" Đang hiện {min(6, len(priced))} trong {len(priced)} chuyến có giá, rẻ nhất trước." if priced else ""
+        st.caption(f"Lấy từ Google Flights lúc {result['at']:%H:%M ngày %d/%m}.{more}{old} Vé có thể hết hoặc đổi giá "
+                   "bất cứ lúc nào, hãng bay xác nhận lúc bạn đặt."
+                   + (f" Nhóm {members} người: chỉ tra được 9 người một lần." if members > 9 else ""))
+    st.link_button(f"Mua vé {word.lower()} trên Google Flights", page, use_container_width=True)
+
+
+def bus_stop(town, point):
+    """(nơi đi xe, mã Vexere, tên trong link, có phải đi tàu thêm không) hoặc None."""
+    port = ISLAND_PORTS.get(town)
+    if not port and _island(point) is not None and town not in BUS_PROVINCE_OF:
+        return None
+    name = port or town
+    if name not in BUS_PROVINCE_OF:
+        near = nearest_town(point)
+        if not near or near[0] not in BUS_PROVINCE_OF:
+            return None
+        name = near[0]
+    code = BUS_PROVINCE_OF[name]
+    return (name, *BUS_TOWNS.get(name, (f"1{code}", BUS_PROVINCES[code][0])), bool(port), code)
+
+
+def bus_page(start, end):
+    return f"https://vexere.com/vi-VN/ve-xe-khach-tu-{start[2]}-di-{end[2]}-{start[1]}t{end[1]}1.html"
+
+
+def bus_button(start, end, day):
+    """Nút mở đúng trang của tuyến xe khách trên Vexere."""
+    if not start or not end or start[4] == end[4]:
+        st.caption("Không có tuyến xe khách phù hợp cho chặng này.")
+        return
+    st.link_button(f"🚌 Vé xe {start[0]} đi {end[0]}, ngày {date.fromisoformat(day):%d/%m}", bus_page(start, end),
+                   use_container_width=True, help="Mở Vexere. Sang đó bạn chọn lại ngày đi để xem giá và chỗ trống.")
+    if start[3] or end[3]:
+        st.caption(f"Đi tàu từ đảo vào {start[0]} trước." if start[3] else f"Từ {end[0]} đi tiếp bằng tàu ra đảo.")
+
+
+def show_tickets(data, trip):
+    """Hỏi người dùng đang ở đâu rồi gợi ý vé máy bay và vé xe tới nơi đến."""
+    section_title("Vé từ chỗ bạn đến nơi chơi")
+    today = str(_now_vn().date())
+    show_chosen_tickets(data, trip)
+    if trip["end_date"] < today:
+        st.info("Chuyến đi đã kết thúc nên không còn vé để xem.")
+        return
+    towns, trip_id = plan_towns(), trip["id"]
+    key = f"origin_{trip_id}"
+    with st.container(border=True):
+        c1, c2 = st.columns(2, vertical_alignment="bottom")
+        with c2:
+            here = _locate_button()(key=f"locate_{trip_id}", default=None)
+        if isinstance(here, dict) and here.get("at") != st.session_state.get(f"located_{trip_id}"):
+            st.session_state[f"located_{trip_id}"] = here.get("at")
+            point = (float(here["lat"]), float(here["lon"]))
+            near = min(towns, key=lambda name: distance_km(point, towns[name]))
+            if distance_km(point, towns[near]) <= 120:
+                st.session_state[key] = near
+                st.session_state[f"located_text_{trip_id}"] = near
+            else:
+                st.warning("Vị trí của bạn nằm ngoài Việt Nam, ứng dụng chỉ gợi ý vé trong nước. "
+                           "Bạn chọn nơi sẽ xuất phát ở ô bên cạnh nhé.")
+        known = trip.get("origin") or st.session_state.get("last_origin")
+        if key not in st.session_state:
+            st.session_state[key] = known if known in towns else None
+        with c1:
+            origin = st.selectbox("Bạn đang ở đâu?", list(towns), key=key, placeholder="Chọn nơi xuất phát")
+        if origin and origin == st.session_state.get(f"located_text_{trip_id}"):
+            st.caption(f"Vị trí của bạn gần {origin} nhất. Nếu chưa đúng, hãy chọn lại trong ô trên. "
+                       "Ứng dụng chỉ lưu tên nơi này, không lưu tọa độ.")
+        if origin and origin != trip.get("origin"):
+            trip["origin"] = origin
+            save_data(data)
+        if not origin:
+            st.caption("Bấm nút lấy vị trí hoặc chọn trong ô, ứng dụng sẽ gợi ý vé cho ngày đi và ngày về của chuyến này.")
+            return
+        st.session_state.last_origin = origin
+
+        target = find_town(trip.get("destination", ""))
+        if not target:
+            st.info("Chưa biết chuyến này đi đâu để tìm vé. Hãy sửa điểm đến thành tên tỉnh hoặc nơi du lịch, ví dụ Đà Lạt.")
+            return
+        a, b = (origin, towns[origin]), (target[0], tuple(target[1]))
+        if distance_km(a[1], b[1]) < 20:
+            st.success(f"Bạn đang ở ngay {b[0]} rồi, không cần vé máy bay hay xe khách.")
+            return
+        mode = st.radio("Bạn cần vé nào?", ["both", "go", "back"], key=f"way_{trip_id}", horizontal=True, format_func={
+            "both": "Khứ hồi", "go": f"Chỉ chiều đi: {a[0]} đến {b[0]}", "back": f"Chỉ chiều về: {b[0]} đến {a[0]}"}.get)
+        sides = ["go", "back"] if mode == "both" else [mode]
+        days, first = {}, today
+        for side, box in zip(sides, st.columns(2)):
+            planned = trip["start_date" if side == "go" else "end_date"]
+            word = "đi" if side == "go" else "về"
+            with box:
+                # Ngày của chuyến đã qua thì để ngày sớm nhất còn đi được, người dùng đổi được
+                days[side] = str(st.date_input(
+                    f"Ngày {word}", value=date.fromisoformat(max(planned, first)), min_value=date.fromisoformat(first),
+                    format="DD/MM/YYYY", key=f"ticket_day_{trip_id}_{side}_{planned}_{first}"))
+                if planned < today:
+                    st.caption(f"Ngày {word} của chuyến, {date.fromisoformat(planned):%d/%m/%Y}, đã qua nên đang để hôm nay. "
+                               "Bạn có thể chọn ngày khác.")
+            first = days[side]  # ngày về không thể trước ngày đi
+
+        # Đi xa thì chấp nhận sân bay xa hơn rồi đi xe tiếp, ví dụ Sài Gòn đi Sa Pa bay tới Nội Bài
+        reach = 350 if distance_km(a[1], b[1]) >= 500 else 130
+        origins, targets = airports_near(a[1], reach), airports_near(b[1], reach)
+        island = _island(a[1]) != _island(b[1])
+        fly = bool(origins and targets and not set(origins) & set(targets)
+                   and (island or distance_km(a[1], b[1]) >= 200))
+        ends = {"go": (a, b, origins, targets), "back": (b, a, targets, origins)}
+        if fly:
+            kind = "khứ hồi" if mode == "both" else "chiều đi" if mode == "go" else "chiều về"
+            _, _, leave, land = ends[sides[0]]
+            page = flights_page(leave, land, days[sides[0]], days["back"] if mode == "both" else "")
+            if _flight_key():
+                people = min(int(trip.get("members", 1) or 1), 9)
+                c1, c2 = st.columns(2)
+                with c1:
+                    search = st.button(f"✈️ Tra vé máy bay {kind}", type="primary", use_container_width=True, key="flight_search")
+                with c2:
+                    st.link_button(f"Vé máy bay {kind} trên Google Flights", page, use_container_width=True)
+                if search:
+                    run_flight_searches([(tuple(ends[s][2]), tuple(ends[s][3]), days[s], people) for s in sides])
+            else:
+                st.link_button(f"✈️ Vé máy bay {kind} trên Google Flights", page, type="primary", use_container_width=True)
+        for side, box in zip(sides, st.columns(len(sides))):
+            with box:
+                bus_button(bus_stop(*ends[side][0]), bus_stop(*ends[side][1]), days[side])
+        if fly:
+            for name, point, codes in ((*a, origins), (*b, targets)):
+                km = distance_km(point, AIRPORTS[codes[0]][1:])
+                if km >= 60:
+                    st.caption(f"Sân bay {AIRPORTS[codes[0]][0]} cách {name} khoảng {km_text(km * 1.35)} đường bộ.")
+            if _flight_key():
+                for side in sides:
+                    start, end, leave, land = ends[side]
+                    show_flights(data, trip, f"{side}_flight", leave, land, days[side], start[0], end[0])
+
+
 SCHEDULE_MODES = ["✍️ Tự thêm hoạt động", "✨ Gợi ý sẵn lịch trình"]
 
 
@@ -5025,6 +5527,10 @@ def page_schedule(data):
 
     stats_strip(stats)
 
+    # ==================== VÉ ĐẾN NƠI ====================
+    show_tickets(data, trip)
+    show_ticket_prices(data, trip)
+
     # ==================== CHỌN CÁCH LÊN LỊCH ====================
     mode = st.radio("Bạn muốn lên lịch cách nào?", SCHEDULE_MODES, horizontal=True, key="schedule_mode")
     if mode == SCHEDULE_MODES[1]:
@@ -5067,6 +5573,8 @@ def page_schedule(data):
             if cat in expense_totals:
                 expense_totals[cat] += amount
 
+    ticket_total = ticket_cost(trip) * members
+    total_expense += ticket_total
     remaining = budget - total_expense
 
     # ==================== THÔNG TIN CHI PHÍ ====================
@@ -5074,11 +5582,14 @@ def page_schedule(data):
         ("Thành viên", f"{members} người"),
         ("Ngân sách ban đầu", f"{budget:,.0f} đ"),
         ("Chi phí dự kiến", f"{total_expense:,.0f} đ"),
+        ("Dự kiến mỗi người", f"{total_expense / members:,.0f} đ"),
         ("Còn lại", f"{remaining:,.0f} đ"),
     ])
 
     # ==================== CHI TIẾT TỪNG LOẠI ====================
-    show_html('<div class="cost">' + "".join(
+    show_html('<div class="cost">'
+              '<div><div class="pemoji" style="background:#E6F0EB">🎫</div><div><small>Vé đi lại</small>'
+              f'<b>{ticket_total:,.0f} đ</b></div></div>' + "".join(
         f'<div><div class="pemoji" style="background:{EXPLORE_CATS[cat][2]}">'
         f'{EXPLORE_CATS[cat][0]}</div><div><small>{EXPLORE_CATS[cat][1]}</small>'
         f'<b>{expense_totals[cat]:,.0f} đ</b></div></div>'
