@@ -6041,6 +6041,35 @@ VIDEO_FADE = 14          # số khung hình để ảnh này chuyển sang ảnh
 VIDEO_MAX_PHOTOS = 40
 VIDEO_SHAPES = {"Ngang, để xem trên máy tính": (1280, 720), "Dọc, để đăng TikTok hoặc Reels": (720, 1280)}
 VIDEO_MUSIC = {"mp3": "mp3", "wav": "wav", "m4a": "mov"}  # đuôi tệp nhạc: cách đọc
+# Nhạc có sẵn: các tệp MP3 và danh_sach.json (tên bài, tác giả, cảm giác) nằm chung trong một tệp zip.
+# Giấy phép CC BY 4.0 cho dùng và đăng lại tự do, chỉ cần ghi tên tác giả.
+MUSIC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nhac_nen.zip")
+NO_MUSIC, OWN_MUSIC = "Không có nhạc", "Nhạc của tôi (tải tệp lên)"
+
+
+@st.cache_data(show_spinner=False)
+def _read_music(modified):
+    """Danh sách nhạc có sẵn: {"tên hiện trong ô chọn": thông tin bài}."""
+    try:
+        with zipfile.ZipFile(MUSIC_FILE) as pack:
+            return {f"{song['mood']}: {song['title']}": song for song in json.loads(pack.read("danh_sach.json"))}
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return {}
+
+
+def ready_music():
+    return _read_music(os.path.getmtime(MUSIC_FILE)) if os.path.exists(MUSIC_FILE) else {}
+
+
+def _song_bytes(song):
+    with zipfile.ZipFile(MUSIC_FILE) as pack:
+        return pack.read(song["file"])
+
+
+def music_credit(song):
+    """Lời ghi tên tác giả mà giấy phép yêu cầu."""
+    return (f'Nhạc: "{song["title"]}" - {song["artist"]} ({song["site"]}), đã chỉnh âm lượng. '
+            f'Giấy phép Creative Commons {song["license"]}: {song["link"]}')
 
 
 @st.cache_resource
@@ -6116,7 +6145,7 @@ def _caption_layer(size, title, note):
     return layer
 
 
-def _title_card(size, title, note, stamps):
+def _title_card(size, title, note, stamps, credit=""):
     """Trang mở đầu và kết thúc: bản đồ Việt Nam với các tỉnh đã đến sáng màu."""
     card = Image.new("RGB", (size[0] * 2, size[1] * 2), "#12383D")  # vẽ gấp đôi rồi thu nhỏ cho mịn
     pen, tall = ImageDraw.Draw(card), size[1] > size[0]
@@ -6148,6 +6177,14 @@ def _title_card(size, title, note, stamps):
         x = (card.width - font.getlength(line)) / 2 if tall else card.width * .06
         pen.text((x, y), line, font=font, fill=fill)
         y += font.size * 1.35
+    if credit:
+        tiny = _video_font(round(unit * .026))
+        lines = _wrap(credit, tiny, card.width * (.86 if tall else .5), 4)
+        y = card.height * .95 - len(lines) * tiny.size * 1.4
+        for line in lines:
+            x = (card.width - tiny.getlength(line)) / 2 if tall else card.width * .06
+            pen.text((x, y), line, font=tiny, fill="#D3E2DB")
+            y += tiny.size * 1.4
     return card.resize(size, Image.Resampling.LANCZOS)
 
 
@@ -6218,7 +6255,7 @@ def make_video(slides, size, seconds, music=None, progress=None):
             return f.read()
 
 
-def memory_slides(memories, stamps, size, title):
+def memory_slides(memories, stamps, size, title, credit=""):
     """Mở đầu, từng ảnh theo ngày, rồi trang kết."""
     days = [m["date"] for m in memories]
     span = " - ".join(dict.fromkeys(f"{date.fromisoformat(d):%d/%m/%Y}" for d in (min(days), max(days))))
@@ -6235,7 +6272,7 @@ def memory_slides(memories, stamps, size, title):
                 left -= 1
     count = len(slides) - 1
     slides.append((lambda: _title_card(size, f"Đã đến {len(stamps)}/{len(DESTINATIONS)} tỉnh, thành",
-                                       "Hộ chiếu Việt Nam", set(stamps)), None))
+                                       "Hộ chiếu Việt Nam", set(stamps), credit), None))
     return slides, count
 
 
@@ -6262,28 +6299,44 @@ def show_video_maker(memories, stamps):
         shape = c2.selectbox("Kiểu video", list(VIDEO_SHAPES), key="video_shape")
         title = c1.text_input("Tên video", value="Những nơi mình đã qua", max_chars=60, key="video_title")
         seconds = c2.slider("Mỗi ảnh hiện mấy giây", 2.0, 6.0, 3.0, .5, key="video_seconds")
-        music = st.file_uploader("Nhạc nền (không bắt buộc, loại MP3, M4A hoặc WAV)", type=list(VIDEO_MUSIC), key="video_music")
-        st.caption("Nhạc có bản quyền có thể bị TikTok, Facebook hoặc YouTube tắt tiếng khi bạn đăng lên.")
+        songs = ready_music()
+        pick = st.selectbox("Nhạc nền", [NO_MUSIC, *songs, OWN_MUSIC], key="video_song")
+        song, music = songs.get(pick), None
+        if song:
+            st.audio(_song_bytes(song), format="audio/mpeg")
+            st.caption(f"Nhạc miễn phí của {song['artist']}. Tên bài và tác giả được ghi sẵn ở cuối video.")
+        elif pick == OWN_MUSIC:
+            music = st.file_uploader("Chọn tệp nhạc (loại MP3, M4A hoặc WAV)", type=list(VIDEO_MUSIC), key="video_music")
+            st.caption("Nhạc có bản quyền có thể bị TikTok, Facebook hoặc YouTube tắt tiếng khi bạn đăng lên.")
         chosen = sorted(groups.get(group, with_photos), key=lambda m: (m["date"], m.get("created", "")))
         photos = sum(len(m["photos"]) for m in chosen)
         if photos > VIDEO_MAX_PHOTOS:
             st.caption(f"Có {photos} ảnh, video sẽ lấy {VIDEO_MAX_PHOTOS} ảnh đầu tiên theo ngày.")
+        if pick == OWN_MUSIC and not music:
+            st.caption("Bạn chưa chọn tệp nhạc, nên video sẽ không có tiếng.")
         if st.button("🎬 Tạo video", type="primary", key="video_make"):
             st.session_state.pop("video", None)
+            st.session_state.pop("video_credit", None)
             slot = _video_slot()
             if not slot.acquire(blocking=False):
                 st.warning("Đang có một video khác được tạo. Bạn đợi một chút rồi bấm lại nhé.")
             else:
                 try:
                     bar = st.progress(0.0, "Đang ghép ảnh thành video...")
-                    slides, count = memory_slides(chosen, stamps, VIDEO_SHAPES[shape], title.strip() or "Kỷ niệm")
+                    slides, count = memory_slides(chosen, stamps, VIDEO_SHAPES[shape], title.strip() or "Kỷ niệm",
+                                                  music_credit(song) if song else "")
                     if not count:
                         st.error("Chưa mở được ảnh nào, bạn thử lại sau ít phút nhé.")
                     else:
+                        if song:
+                            sound = (_song_bytes(song), "mp3")
+                        else:
+                            sound = (music.getvalue(), music.name.rsplit(".", 1)[-1].lower()) if music else None
                         st.session_state["video"] = make_video(
-                            slides, VIDEO_SHAPES[shape], seconds,
-                            (music.getvalue(), music.name.rsplit(".", 1)[-1].lower()) if music else None,
+                            slides, VIDEO_SHAPES[shape], seconds, sound,
                             lambda part: bar.progress(part, f"Đang ghép ảnh thành video... {part * 100:.0f}%"))
+                        if song:
+                            st.session_state["video_credit"] = music_credit(song)
                     bar.empty()
                 except (RuntimeError, OSError) as error:
                     bar.empty()
@@ -6295,6 +6348,10 @@ def show_video_maker(memories, stamps):
             middle.video(st.session_state["video"], format="video/mp4")
             st.download_button("⬇️ Tải video về máy", st.session_state["video"], file_name="video_ky_niem.mp4",
                                mime="video/mp4", type="primary", use_container_width=True, key="video_save")
+            if st.session_state.get("video_credit"):
+                st.caption("Khi đăng video lên mạng, bạn dán thêm dòng này vào phần mô tả. "
+                           "Đây là điều tác giả yêu cầu để được dùng nhạc miễn phí.")
+                st.code(st.session_state["video_credit"], language=None, wrap_lines=True)
 
 
 # ==================== PAGE 5: HỘ CHIẾU ====================
