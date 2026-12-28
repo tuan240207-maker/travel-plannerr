@@ -2662,8 +2662,75 @@ HOME_POSTERS = [
 
 
 # ==================== TẢI APP VỀ MÁY ====================
-# Hai tệp cài đặt nằm cạnh sd.py; thiếu tệp nào thì mục đó tự ẩn
-APP_FILES = {"android": "TravelPlanner.apk", "windows": "TravelPlanner-Setup.exe"}
+# Hai tệp này nằm cạnh sd.py; thiếu tệp nào thì phần đó tự ẩn
+ANDROID_FILE = "TravelPlanner.apk"
+ICON_FILE = "bieu_tuong.png"
+# Safari cần biểu tượng ở một địa chỉ web riêng, nên lấy từ GitHub
+ICON_LINK = "https://raw.githubusercontent.com/tuan240207-maker/travel-plannerr/main/" + ICON_FILE
+
+# Chạy ở trang ngoài cùng: đổi tên và biểu tượng "Streamlit" thành của Travel Planner khi cài trang thành app,
+# và giữ lại lời mời cài của trình duyệt cho nút "Cài vào máy tính"
+APP_NAME_SCRIPT = """
+(() => {
+  if (window.travelPlannerApp) return;
+  window.travelPlannerApp = {invite: null, installed: false};
+  addEventListener("beforeinstallprompt", e => { e.preventDefault(); travelPlannerApp.invite = e; });
+  addEventListener("appinstalled", () => { travelPlannerApp.invite = null; travelPlannerApp.installed = true; });
+  const root = location.origin, icon = "ICON_DATA";
+  const about = {
+    id: root + "/travel-planner", name: "Travel Planner", short_name: "Travel Planner", lang: "vi",
+    start_url: root + "/?embed=true", scope: root + "/", display: "standalone",
+    background_color: "#F2F7F4", theme_color: "#F2F7F4",
+    icons: ["any", "maskable"].map(purpose => ({src: icon, sizes: "512x512", type: "image/png", purpose}))
+  };
+  const put = (tag, key, name, field, value) => {
+    document.head.querySelectorAll(`${tag}[${key}="${name}"]`).forEach(old => old.remove());
+    const made = document.createElement(tag);
+    made.setAttribute(key, name); made.setAttribute(field, value); document.head.append(made);
+  };
+  put("link", "rel", "apple-touch-icon", "href", "ICON_LINK");
+  put("meta", "name", "apple-mobile-web-app-title", "content", "Travel Planner");
+  put("meta", "name", "theme-color", "content", "#F2F7F4");
+  put("link", "rel", "manifest", "href", "data:application/manifest+json," + encodeURIComponent(JSON.stringify(about)));
+})();
+"""
+
+INSTALL_BUTTON = """<!DOCTYPE html><html lang="vi"><meta charset="utf-8"><style>
+body { margin: 0; font-family: "Source Sans Pro", "Source Sans", sans-serif; color: #4C6468; }
+button { width: 100%; height: 42px; border: 0; border-radius: 10px; background: #C8402A; color: #fff;
+  font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; }
+button:hover, button:focus-visible { background: #A93421; } button[hidden] { display: none; }
+p { margin: 0; font-size: 14px; line-height: 1.4; }</style>
+<button id="go" hidden>⬇️ Cài vào máy tính</button><p id="note" role="status">Đang kiểm tra trình duyệt…</p><script>
+const go = document.getElementById("go"), note = document.getElementById("note"), start = Date.now();
+const app = () => { try { return window.top.travelPlannerApp || {}; } catch (e) { return {}; } };
+const show = () => {
+  go.hidden = !app().invite;
+  note.textContent = app().installed ? "Đã cài xong. Bạn tìm Travel Planner trong menu Start nhé." : app().invite ? ""
+    : Date.now() - start < 5000 ? "Đang kiểm tra trình duyệt…" : "Bạn cài theo các bước ngay dưới đây nhé.";
+};
+setInterval(show, 500); show();
+go.onclick = async () => { const invite = app().invite; if (!invite) return;
+  window.top.travelPlannerApp.invite = null; await invite.prompt(); show(); };
+</script></html>"""
+
+
+def run_page(page, height):
+    if hasattr(st, "iframe"):
+        st.iframe(page, height=height)
+    else:
+        import streamlit.components.v1 as components
+        components.html(page, height=height)
+
+
+def name_the_app():
+    icon = app_file(ICON_FILE)
+    if not icon:
+        return
+    script = APP_NAME_SCRIPT.replace("ICON_DATA", "data:image/png;base64," + base64.b64encode(icon).decode())
+    script = json.dumps(script.replace("ICON_LINK", ICON_LINK)).replace("</", "<\\/")
+    run_page("<script>try { const d = window.top.document, s = d.createElement('script'); "
+             f"s.textContent = {script}; d.head.append(s); s.remove(); }} catch (e) {{}}</script>", 1)
 
 
 @st.cache_data
@@ -2672,8 +2739,8 @@ def _app_file(path, modified):
         return f.read()
 
 
-def app_file(kind):
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), APP_FILES[kind])
+def app_file(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     try:
         return _app_file(path, os.path.getmtime(path))
     except OSError:
@@ -2692,25 +2759,22 @@ def inside_app():
 def download_app_box():
     if inside_app():
         return
-    android, windows = app_file("android"), app_file("windows")
+    android = app_file(ANDROID_FILE)
     with st.expander("📲 Tải app về điện thoại hoặc máy tính"):
         c1, c2, c3 = st.columns(3)
         with c1:
             st.markdown("**Điện thoại Android**")
             if android:
-                st.download_button("⬇️ Tải cho Android", android, file_name=APP_FILES["android"],
+                st.download_button("⬇️ Tải cho Android", android, file_name=ANDROID_FILE,
                                    mime="application/vnd.android.package-archive", key="get_android",
                                    type="primary", use_container_width=True)
             st.caption("Tải xong bấm vào tệp, chọn Cài đặt. Nếu máy hỏi, "
                        "bạn cho phép trình duyệt cài ứng dụng rồi quay lại cài tiếp.")
         with c2:
             st.markdown("**Máy tính Windows**")
-            if windows:
-                st.download_button("⬇️ Tải cho Windows", windows, file_name=APP_FILES["windows"],
-                                   mime="application/octet-stream", key="get_windows",
-                                   type="primary", use_container_width=True)
-            st.caption("Tải xong bấm đúp vào tệp, rồi bấm Cài đặt. "
-                       "App sẽ có biểu tượng trên màn hình chính.")
+            run_page(INSTALL_BUTTON, 44)
+            st.caption("Hoặc mở trang này bằng Edge, bấm dấu ba chấm ở góc trên, chọn Công cụ khác (More tools), "
+                       "Ứng dụng (Apps), rồi Cài trang web này dưới dạng ứng dụng (Install this site as an app).")
         with c3:
             st.markdown("**iPhone, iPad**")
             st.caption("Mở trang này bằng Safari, bấm nút Chia sẻ, chọn Thêm vào MH chính. "
@@ -6885,3 +6949,4 @@ elif page == PAGE_ACCOUNT:
     page_account()
 
 cookie_frame()
+name_the_app()
