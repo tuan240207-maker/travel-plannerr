@@ -2661,6 +2661,62 @@ HOME_POSTERS = [
 
 
 
+# ==================== TẢI APP VỀ MÁY ====================
+# Hai tệp cài đặt nằm cạnh sd.py; thiếu tệp nào thì mục đó tự ẩn
+APP_FILES = {"android": "TravelPlanner.apk", "windows": "TravelPlanner-Setup.exe"}
+
+
+@st.cache_data
+def _app_file(path, modified):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def app_file(kind):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), APP_FILES[kind])
+    try:
+        return _app_file(path, os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+def inside_app():
+    """Đang mở bằng app đã cài thì không cần mời tải app nữa."""
+    try:
+        return bool(getattr(st.context, "is_embedded", False)) or \
+            "TravelPlannerApp" in (st.context.headers.get("User-Agent") or "")
+    except Exception:
+        return False
+
+
+def download_app_box():
+    if inside_app():
+        return
+    android, windows = app_file("android"), app_file("windows")
+    with st.expander("📲 Tải app về điện thoại hoặc máy tính"):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown("**Điện thoại Android**")
+            if android:
+                st.download_button("⬇️ Tải cho Android", android, file_name=APP_FILES["android"],
+                                   mime="application/vnd.android.package-archive", key="get_android",
+                                   type="primary", use_container_width=True)
+            st.caption("Tải xong bấm vào tệp, chọn Cài đặt. Nếu máy hỏi, "
+                       "bạn cho phép trình duyệt cài ứng dụng rồi quay lại cài tiếp.")
+        with c2:
+            st.markdown("**Máy tính Windows**")
+            if windows:
+                st.download_button("⬇️ Tải cho Windows", windows, file_name=APP_FILES["windows"],
+                                   mime="application/octet-stream", key="get_windows",
+                                   type="primary", use_container_width=True)
+            st.caption("Tải xong bấm đúp vào tệp, rồi bấm Cài đặt. "
+                       "App sẽ có biểu tượng trên màn hình chính.")
+        with c3:
+            st.markdown("**iPhone, iPad**")
+            st.caption("Mở trang này bằng Safari, bấm nút Chia sẻ, chọn Thêm vào MH chính. "
+                       "Biểu tượng sẽ nằm cạnh các app khác.")
+
+
 def page_home(data):
     trips = sorted(
         data.get("trips", []),
@@ -2723,6 +2779,8 @@ def page_home(data):
             use_container_width=True,
             on_click=go_to_schedule
         )
+
+    download_app_box()
 
     # ==================== RECENT TRIPS ====================
     section_title("Chuyến đi gần đây")
