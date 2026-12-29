@@ -38,7 +38,7 @@ from contextlib import contextmanager
 from functools import partial
 from datetime import datetime, date, timedelta, timezone
 from io import BytesIO
-from urllib.parse import urlencode
+from urllib.parse import quote_plus, urlencode
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 # PDF
@@ -2557,6 +2557,13 @@ APP_CSS = """
 .price-tip .l, .price-tip .n { font-size: 13px; color: #6B4A08; }
 .price-tip .v { font-size: 20px; font-weight: 700; color: var(--den-long); margin: 2px 0; }
 
+.intro { padding: 4px 0 12px; }
+.intro .n { font-family: var(--tieu-de); font-weight: 700; font-size: 24px; color: var(--chu); }
+.intro .t { font-size: 16px; line-height: 1.45; margin-top: 4px; color: var(--chu); }
+.intro .c { font-size: 13px; color: var(--chu-phu); margin: 6px 0 10px; }
+.intro a.cc { display: inline; padding: 0; font-size: 13px; }
+.intro a:not(.cc) { display: block; width: fit-content; padding: 5px 0; color: var(--bien); font-weight: 600; font-size: 14px; }
+
 /* ===== Hộ chiếu ===== */
 .stamp-page { background: #fff; border: 1px solid var(--vien); border-radius: 16px; padding: 18px; text-align: center; margin-bottom: 12px; }
 .stamp-page img { width: 210px; max-width: 80%; }
@@ -3040,6 +3047,266 @@ def explore_search_results(query, cat_key, region):
 
 
 
+# ==================== VIDEO GIỚI THIỆU TỈNH THÀNH ====================
+# Video ngắn (dưới 4 phút) trên YouTube, phát bằng trình phát của YouTube nên không tốn chỗ lưu.
+# Mỗi dòng: (vùng, mã video, số giây, tên video, kênh, các địa danh cũng dẫn tới video này)
+# Muốn đổi video: thay mã video, tức phần sau "watch?v=" trong địa chỉ YouTube.
+PROVINCE_VIDEOS = {
+    "Hà Nội": [
+        ("Hà Nội", "MT8vPndyDa8", 214, "Toàn cảnh Hà Nội", "Hachi8Media", ""),
+    ],
+    "Hải Phòng": [
+        ("Hải Phòng", "B66ngP5mwrs", 110, "Hai Phong – The Red Flamboyant City", "Grand Journey Lâm Vũ", ""),
+        ("Hải Dương", "ufb7GTMAb2I", 140, "Di tích Côn Sơn - Kiếp Bạc, Hải Dương", "Đào Tiến Triển", ""),
+    ],
+    "Tuyên Quang": [
+        ("Tuyên Quang", "rGfppfIB5Gg", 121, "Tuyên Quang, nơi vẻ đẹp hội tụ", "Du lịch Tuyên Quang", ""),
+        ("Hà Giang", "k02boAaurJI", 153, "Hà Giang mùa xuân - Có một Hà Giang đẹp như mơ", "HA GIANG TRE TRAVEL", "Đồng Văn, Mã Pí Lèng, Hoàng Su Phì, Mèo Vạc, Quản Bạ"),
+    ],
+    "Lào Cai": [
+        ("Lào Cai", "2_86KFKD1wE", 191, "Sapa, Vietnam By Drone", "Welcome To Vietnam", ""),
+        ("Yên Bái", "weSAe5Zz5H8", 79, "Mù Cang Chải mùa lúa chín", "Kameraman Detour", "Mù Cang Chải, Nghĩa Lộ, Tú Lệ"),
+    ],
+    "Thái Nguyên": [
+        ("Thái Nguyên", "YcuYz8hz_Ko", 114, "Mùa du lịch Thái Nguyên 2026: Hồ trên núi - Trà trong mây", "Báo và Phát thanh Truyền hình Thái Nguyên", ""),
+        ("Bắc Kạn", "ib2x104-JTQ", 63, "This is Ba Be Lake", "HOÀNG ĐÔNG BẮC TV", "Ba Bể"),
+    ],
+    "Phú Thọ": [
+        ("Phú Thọ", "4G-OrlI-cts", 201, "Đền Hùng - Tìm về Đất Tổ linh thiêng", "Đất Tổ", ""),
+        ("Vĩnh Phúc", "GAeBmeYnOIQ", 140, "Tam Đảo, thị trấn sương mù", "Flycam 4K", "Tam Đảo"),
+        ("Hòa Bình", "rWCICt3FfYA", 159, "Thung lũng Mai Châu - Hòa Bình", "Phan Vu Production", "Mai Châu, Kim Bôi"),
+    ],
+    "Bắc Ninh": [
+        ("Bắc Ninh", "UlUHN2mdsL4", 238, "Bắc Ninh trong tôi", "Nếm TV", ""),
+        ("Bắc Giang", "Zp1M9dN2lFg", 164, "Thành phố Bắc Giang", "Amazing Things in Vietnam", "Tây Yên Tử, Lục Ngạn"),
+    ],
+    "Quảng Ninh": [
+        ("Quảng Ninh", "iTkYCuq1GJU", 185, "Quảng Ninh - Tinh hoa di sản, thăng hoa cảm xúc", "Heritage Vietnam Airlines", ""),
+    ],
+    "Ninh Bình": [
+        ("Ninh Bình", "aoUIUiNWY88", 185, "Trang An, Ninh Binh - The world natural and cultural heritage", "Amazing Things in Vietnam", ""),
+        ("Hà Nam", "3QRGSGW21Jg", 177, "Chùa Tam Chúc", "Flycam 4K", "Tam Chúc"),
+        ("Nam Định", "3MBcumap-Kc", 164, "Thành phố Nam Định, vẻ đẹp tiềm ẩn", "GREAT NAM ĐỊNH", ""),
+    ],
+    "Hưng Yên": [
+        ("Hưng Yên", "5DgOPyLi-bk", 196, "Về Hưng Yên ghé thăm Phố Hiến", "Hoàng Khuyên", ""),
+        ("Thái Bình", "QrASY8fbXBk", 126, "Vẻ đẹp biển Cồn Vành nhìn từ trên cao", "Ký Ức Thái Bình", "Đồng Châu, Cồn Vành, Thái Thụy"),
+    ],
+    "Cao Bằng": [
+        ("Cao Bằng", "9hhu0Jspays", 178, "Non nước Cao Bằng - Thác Bản Giốc", "Hachi8Media", ""),
+    ],
+    "Lạng Sơn": [
+        ("Lạng Sơn", "1INf94xtCPc", 188, "Bắc Sơn, thiên đường màu xanh lá cây", "Flycam 4K", ""),
+    ],
+    "Điện Biên": [
+        ("Điện Biên", "P5vU3orx9b0", 52, "Vinh quang Điện Biên Phủ - Trải nghiệm bất tận", "Đài Truyền hình Điện Biên", ""),
+    ],
+    "Lai Châu": [
+        ("Lai Châu", "CcCxJIKOc40", 107, "Lai Châu - Vùng đất thiên nhiên kỳ vĩ", "Thông tin Chính phủ", ""),
+    ],
+    "Sơn La": [
+        ("Sơn La", "Dp6wG9Soncw", 180, "Vẻ đẹp khó cưỡng của cao nguyên Mộc Châu", "Vietnam Road Trip", ""),
+    ],
+    "Thanh Hóa": [
+        ("Thanh Hóa", "VKdf0T2mzcs", 127, "Sắc màu văn hóa xứ Thanh", "TRUYỀN HÌNH VIỆT TRAVEL", ""),
+    ],
+    "Nghệ An": [
+        ("Nghệ An", "WNvaEIJDNQ0", 214, "Tổng hợp các địa danh của Nghệ An", "Nếm TV", ""),
+    ],
+    "Hà Tĩnh": [
+        ("Hà Tĩnh", "LKTGGFxfDrY", 129, "7 địa điểm không thể bỏ qua khi đến Hà Tĩnh", "Black Moon", ""),
+    ],
+    "Quảng Trị": [
+        ("Quảng Trị", "od1RqQ8N4PI", 180, "Quang Tri Flycam 2023", "SMedia", ""),
+        ("Quảng Bình", "VeP5nxrLXc0", 70, "Quảng Bình đến để yêu", "VTV24", "Phong Nha, Đồng Hới, Kẻ Bàng, Sơn Đoòng, Tân Hóa"),
+    ],
+    "Huế": [
+        ("Huế", "H9jnHww5fEs", 207, "Cố đô Huế - Vùng đất di sản", "Vuover", ""),
+    ],
+    "Đà Nẵng": [
+        ("Đà Nẵng", "l2KxczkJdn8", 211, "Đà Nẵng nhìn từ trên cao", "nd.vietcuong", ""),
+        ("Quảng Nam", "9nYDcx31DlU", 136, "Phố cổ Hội An", "Dân Xê Dịch", "Hội An, Mỹ Sơn, Cù Lao Chàm, Tam Kỳ"),
+    ],
+    "Quảng Ngãi": [
+        ("Quảng Ngãi", "DgHY-zbQN2A", 177, "Quảng Ngãi - Những cảnh bay từ trên cao tuyệt đẹp", "Amedio Media", ""),
+        ("Kon Tum", "GarFh9yaRLw", 72, "Du lịch Kon Tum: trải nghiệm văn hóa, khám phá thiên nhiên", "Tây Nguyên Ơi", "Măng Đen, Ngọc Hồi"),
+    ],
+    "Gia Lai": [
+        ("Gia Lai", "xN2fHYQmDRU", 51, "Chào mừng bạn đến Gia Lai", "Tây Nguyên Ơi", ""),
+        ("Bình Định", "G9wnPh4jSE4", 134, "Cảnh đẹp Quy Nhơn, Bình Định", "QUY NHON HOMES", "Quy Nhơn, Nhơn Lý, Tây Sơn"),
+    ],
+    "Khánh Hòa": [
+        ("Khánh Hòa", "Qe4nyY7Rieg", 162, "This is Khanh Hoa", "Phạm Hưng", ""),
+        ("Ninh Thuận", "Msiu1GdsoVM", 179, "Ninh Thuận - Miền đất tiên cảnh", "Việt Lê", "Phan Rang, Vĩnh Hy, Ninh Chữ"),
+    ],
+    "Lâm Đồng": [
+        ("Lâm Đồng", "MILNjcJETQQ", 146, "Dalat, Vietnam by Drone", "Welcome To Vietnam", ""),
+        ("Bình Thuận", "XMWxvKWst3o", 184, "Mui Ne, Phan Thiet by Drone", "Welcome To Vietnam", "Phan Thiết, Mũi Né, Phú Quý"),
+        ("Đắk Nông", "hVOXbTbuchs", 113, "Tà Đùng - Đắk Nông", "SônMedia", "Gia Nghĩa, Tà Đùng"),
+    ],
+    "Đắk Lắk": [
+        ("Đắk Lắk", "F71F5lD4UAw", 233, "Du lịch Đắk Lắk - Hành trình đến với thiên nhiên", "DU LỊCH ĐẮK LẮK", ""),
+        ("Phú Yên", "5t5beAI-OcI", 182, "Phú Yên from above", "Kop Dinh", "Tuy Hòa, Sông Cầu, Gành Đá Đĩa"),
+    ],
+    "Hồ Chí Minh": [
+        ("Hồ Chí Minh", "YgVqB43x1xI", 187, "100 điều thú vị: Du lịch Thành phố Hồ Chí Minh", "Vibrant Ho Chi Minh City", ""),
+        ("Bình Dương", "M9FC7Q2FwEo", 122, "Thành phố mới Bình Dương", "Color Trip", "Thủ Dầu Một"),
+        ("Bà Rịa - Vũng Tàu", "j2wN3W0ZsDg", 146, "Thành phố Vũng Tàu", "M&Q Channel", "Vũng Tàu, Hồ Tràm, Long Hải"),
+        ("Côn Đảo", "HXbU15DQvo8", 205, "Côn Đảo - Hòn đảo linh thiêng nhất Việt Nam", "Travel Flycam", ""),
+    ],
+    "Cần Thơ": [
+        ("Cần Thơ", "T8eG0diHCmA", 211, "Khám phá Cần Thơ", "Hachi8Media", ""),
+        ("Sóc Trăng", "G7WtZDhAik4", 59, "Sóc Trăng - Huyền thoại xứ Bạc", "Hà Viễn Du", "Vĩnh Châu"),
+        ("Hậu Giang", "wwiXZt-yLxU", 158, "Thành phố Vị Thanh, Hậu Giang", "VIVU TV", "Vị Thanh, Ngã Bảy"),
+    ],
+    "Đồng Nai": [
+        ("Đồng Nai", "Ii0AozxlMu8", 98, "Cảnh sắc thiên nhiên của Vườn quốc gia Cát Tiên", "VTV SHOWS", ""),
+        ("Bình Phước", "dhZaAIy1-7E", 88, "Binh Phuoc Province", "IMax Wedding", "Bà Rá, Đồng Xoài, Bù Gia Mập"),
+    ],
+    "Tây Ninh": [
+        ("Tây Ninh", "SIKblzAO-Hs", 135, "Toàn cảnh núi Bà Đen nhìn từ trên cao", "OneTouch Media", ""),
+        ("Long An", "nWeNjhdHVP4", 134, "Khám phá Làng nổi Tân Lập - Long An", "Kênh của Đại TG", "Đồng Tháp Mười, Tân An"),
+    ],
+    "Vĩnh Long": [
+        ("Vĩnh Long", "DDFuV7toeGA", 101, "Vĩnh Long - Điểm đến bình yên ở Đồng bằng sông Cửu Long", "THVL Tổng Hợp", ""),
+        ("Bến Tre", "AELdXndq0Ao", 184, "Thành phố Bến Tre - Xứ dừa miền Tây", "OziTraveler", "Cồn Phụng, Chợ Lách"),
+        ("Trà Vinh", "VbxvGior9m4", 191, "Trà Vinh, thành phố xanh của miền Tây", "OziTraveler", "Cầu Kè"),
+    ],
+    "Đồng Tháp": [
+        ("Đồng Tháp", "VCH_hB05r2Q", 165, "Du lịch Đồng Tháp mới - Sinh thái, văn hóa, lịch sử", "VTV4", ""),
+        ("Tiền Giang", "tUYuZEGeQuE", 159, "Chùa Vĩnh Tràng, Tiền Giang", "OziTraveler", "Mỹ Tho, Cái Bè, Gò Công"),
+    ],
+    "An Giang": [
+        ("An Giang", "Ubx6JxFf_88", 123, "An Giang – Chạm để cảm nhận", "An Giang Promotion", ""),
+        ("Kiên Giang", "hvfoPqXD6l4", 222, "Khám phá Kiên Giang từ trên cao", "OziTraveler", "Rạch Giá, Hà Tiên, Nam Du, Hòn Sơn"),
+        ("Phú Quốc", "IxLEvNpYAc0", 206, "Phu Quoc Island, Vietnam", "OziTraveler", ""),
+    ],
+    "Cà Mau": [
+        ("Cà Mau", "xA8lT1izQ4Y", 134, "Cà Mau - Điểm đến du lịch", "Cà Mau", ""),
+        ("Bạc Liêu", "hOyVoRPywWE", 138, "Cảnh đẹp Bạc Liêu từ trên cao", "TrunGo Flycam", "Gành Hào"),
+    ],
+}
+
+
+INTRO_PLAYER = """<!DOCTYPE html><html lang="vi"><meta charset="utf-8"><style>
+body { margin: 0; font: 14px "Be Vietnam Pro", system-ui, sans-serif; color: #17353A; }
+.box { position: relative; padding-top: 56.25%; border-radius: 12px; overflow: hidden; background: #0A2C30; }
+.box iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+button { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 99px; border: 1px solid #BFD3CD; background: #fff; color: #17353A; cursor: pointer; }
+button[aria-pressed=true] { background: #1F6F6B; border-color: #1F6F6B; color: #fff; }
+button:focus-visible { outline: 3px solid #E0A030; outline-offset: 2px; }
+</style>
+<div class="box"><iframe id="yt" title="Video giới thiệu" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen
+ referrerpolicy="strict-origin-when-cross-origin"
+ src="https://www.youtube.com/embed/__ID__?enablejsapi=1&mute=1&rel=0&playsinline=1"></iframe></div>
+<div class="bar"><button id="nhac" aria-pressed="true">🎵 Nhạc nền</button><button id="goc" aria-pressed="false">🔊 Tiếng gốc của video</button></div>
+<audio id="song" loop preload="auto" src="data:audio/mpeg;base64,__SONG__"></audio>
+<script>
+// Nhạc chạy và dừng theo video. Khi dùng nhạc nền thì video tắt tiếng, để hai bên không chồng nhau.
+const yt = document.getElementById("yt"), song = document.getElementById("song"),
+      nhac = document.getElementById("nhac"), goc = document.getElementById("goc"), home = "https://www.youtube.com";
+let music = true, playing = false, heard = false, asked = 0;
+const send = (message) => yt.contentWindow.postMessage(JSON.stringify(message), home);
+const order = (func) => send({ event: "command", func: func, args: [] });
+const show = () => {
+  nhac.setAttribute("aria-pressed", music); goc.setAttribute("aria-pressed", !music);
+  nhac.textContent = "🎵 Nhạc nền";
+  if (!(music && playing)) return song.pause();
+  if (song.paused) song.play().catch((e) => { if (e.name === "NotAllowedError") nhac.textContent = "🎵 Bấm để bật nhạc"; });
+};
+const pick = (useMusic) => { music = useMusic; asked = Date.now(); order(music ? "mute" : "unMute"); show(); };
+nhac.onclick = () => pick(true); goc.onclick = () => pick(false);
+const hello = setInterval(() => heard ? clearInterval(hello) : send({ event: "listening", id: 1, channel: "widget" }), 300);
+window.addEventListener("message", (e) => {
+  if (e.origin !== home || e.source !== yt.contentWindow) return;
+  let data; try { data = JSON.parse(e.data); } catch (error) { return; }
+  heard = true;
+  const info = data.info;
+  if (!info || typeof info !== "object") return;
+  let changed = false;
+  if (typeof info.playerState === "number") { const now = info.playerState === 1; changed = now !== playing; playing = now; }
+  // Người xem tự bật tiếng ngay trên video thì nhường cho tiếng gốc
+  if (info.muted === false && music && playing && Date.now() - asked > 1500) { music = false; changed = true; }
+  if (changed) show();
+});
+// Khung cao vừa bằng video, dù xem trên máy tính hay điện thoại
+const fit = () => { try { window.frameElement.style.height = document.querySelector(".bar").getBoundingClientRect().bottom + 6 + "px"; } catch (e) {} };
+new ResizeObserver(fit).observe(document.querySelector(".box")); fit();
+// Nhạc nhỏ dần ở hai đầu, để đoạn lặp lại nghe êm
+setInterval(() => { if (song.duration) song.volume = .55 * Math.max(0, Math.min(1, song.currentTime / 1.5, (song.duration - song.currentTime) / 2.5)); }, 100);
+</script></html>"""
+INTRO_SONG_BYTES = 1_000_000  # chỉ gửi khoảng một phút nhạc rồi lặp lại, để video mở nhanh
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _intro_song(file, modified):
+    with zipfile.ZipFile(MUSIC_FILE) as pack, pack.open(file) as song:
+        return base64.b64encode(song.read(INTRO_SONG_BYTES)).decode()
+
+
+def intro_player(video_id):
+    """Phát video kèm nhạc có sẵn; trả về bài nhạc đang dùng, hoặc None nếu máy không có tệp nhạc."""
+    songs = list(ready_music().values())
+    try:
+        song = songs[sum(map(ord, video_id)) % len(songs)]
+        body = _intro_song(song["file"], os.path.getmtime(MUSIC_FILE))
+    except (ZeroDivisionError, OSError, KeyError, zipfile.BadZipFile):
+        st.video(f"https://www.youtube.com/watch?v={video_id}")
+        return None
+    run_page(INTRO_PLAYER.replace("__ID__", video_id).replace("__SONG__", body), 330)
+    return song
+
+
+def video_for(province, query):
+    """(số thứ tự video hợp với từ khóa, người dùng có đang tìm đúng tỉnh hay vùng này không)."""
+    q = _norm(query.strip())
+    if len(q) < 2:
+        return 0, False
+    videos = PROVINCE_VIDEOS.get(province, [])
+    # Khớp cả tên trước, để "Hà Nam" không bị nhầm với tên khác có chứa nó
+    for same in (lambda name: q == name, lambda name: q in name):
+        for number, video in enumerate(videos):
+            if any(same(_norm(name)) for name in [video[0], *filter(None, video[5].split(", "))]):
+                return number, True
+    return 0, any(q in _norm(name) for name in DESTINATIONS[province].get("aka", []))
+
+
+def show_province_video(province, query, only=False):
+    """Video giới thiệu: mở sẵn khi tìm đúng tỉnh; còn lại bấm mới tải, để trang mở nhanh."""
+    videos = PROVINCE_VIDEOS.get(province)
+    if not videos:
+        return
+    number, asked = video_for(province, query)
+    # Khóa có kèm từ khóa, để tìm nơi khác thì video đổi theo
+    key = f"{province}_{_norm(query.strip())}"
+    if not st.toggle(f"🎬 Video giới thiệu {province}", value=asked and only, key=f"intro_on_{key}"):
+        return
+    if len(videos) > 1:
+        number = st.radio("Chọn vùng", range(len(videos)), index=number, horizontal=True, key=f"intro_pick_{key}",
+                          label_visibility="collapsed", format_func=lambda i: videos[i][0])
+    area, video_id, seconds, title, channel, _ = videos[number]
+    link = f"https://www.youtube.com/watch?v={video_id}"
+    more = "https://www.youtube.com/results?search_query=" + quote_plus(f"du lịch {area}")
+    left, right = st.columns([3, 2])
+    with left:
+        song = intro_player(video_id)
+    credit = (f"""<div class="c">Nhạc nền: "{html.escape(song['title'])}" - {html.escape(song['artist'])}
+            ({html.escape(song['site'])}), đã cắt ngắn. Giấy phép <a class="cc" href="{html.escape(song['link'])}"
+            target="_blank" rel="noopener">CC {html.escape(song['license'])}</a></div>""" if song else "")
+    with right:
+        show_html(f"""
+        <div class="intro">
+            <div class="n">{html.escape(area)}</div>
+            <div class="t">{html.escape(title)}</div>
+            <div class="c">Kênh {html.escape(channel)} trên YouTube, dài {seconds // 60}:{seconds % 60:02d}</div>
+            <a href="{link}" target="_blank" rel="noopener">Mở trên YouTube</a>
+            <a href="{html.escape(more)}" target="_blank" rel="noopener">Tìm video khác về {html.escape(area)}</a>
+            {credit}
+        </div>
+        """)
+
+
 def _add_place_form(data, ap):
     """Form thêm địa điểm và chi phí vào lịch trình."""
     trips = data["trips"]
@@ -3288,6 +3555,8 @@ def page_explore(data):
             <div class="rb">{html.escape(info.get('region', ''))}, {len(items)} địa điểm</div>
         </div>
         """)
+
+        show_province_video(prov, search, only=sum(video_for(p, search)[1] for p in page_provs) == 1)
 
         total = len(items)
         is_open = prov in st.session_state.get("explore_open", set())
