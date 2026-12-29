@@ -8,6 +8,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (
     KeepTogether, SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 )
+from reportlab.graphics.shapes import Drawing, PolyLine, Rect
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from xml.sax.saxutils import escape as xml_escape
@@ -2473,6 +2474,9 @@ APP_CSS = """
 .days-weather .sky { font-size: 30px; line-height: 1.3; margin-top: 6px; }
 .days-weather .deg { font-size: 20px; font-weight: 700; color: var(--bien); }
 .days-weather .warn { color: var(--den-long); font-weight: 600; }
+.pack-head { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 16px; color: var(--chu); }
+.pack-head span { font-size: 14px; color: var(--chu-phu); }
+[class*="st-key-pack_group"] { background: #fff; border-radius: 16px; }
 .day-weather { font-size: 14px; color: var(--chu-phu); margin-bottom: 10px; }
 .stats { display: flex; flex-wrap: wrap; background: #fff; border: 1px solid var(--vien); border-radius: 16px; }
 .stats > div { flex: 1 1 150px; padding: 16px 22px; }
@@ -2737,6 +2741,11 @@ def go_to_schedule(trip_id=None):
     if trip_id:
         st.session_state.schedule_trip_select = trip_id
     st.session_state.nav_page = "📅 Lập lịch trình"
+
+
+def go_to_packing(trip_id):
+    st.session_state.packing_trip_select = trip_id
+    st.session_state.nav_page = "🎒 Đồ mang đi"
 
 
 def explore_place(name):
@@ -4428,6 +4437,22 @@ def weather_facts(kind, row):
     return icon, sky, degrees, rain, f"Chú ý {', '.join(warn)}" if warn else ""
 
 
+def fetch_weather(places):
+    """Như load_weather, nhưng vừa lỗi mạng thì chưa hỏi lại ngay."""
+    # Mất mạng thì nghỉ 5 phút mới hỏi lại, để trang không bị chậm ở mỗi lần bấm
+    paused = st.session_state.get("weather_failed")
+    if paused and datetime.now() - paused < timedelta(minutes=5):
+        weather, failed = {}, True
+    else:
+        with st.spinner("Đang xem thời tiết..."):
+            weather, failed = load_weather(places)
+        if failed:
+            st.session_state.weather_failed = datetime.now()
+        else:
+            st.session_state.pop("weather_failed", None)
+    return weather, failed
+
+
 def show_weather(trip, days):
     """Thẻ thời tiết từng ngày của chuyến đi; trả về số liệu để dùng ở phần chi tiết."""
     today = str(date.today())
@@ -4440,17 +4465,7 @@ def show_weather(trip, days):
                 "hoặc nơi du lịch, ví dụ Đà Lạt, hoặc thêm địa điểm vào lịch trình.")
         return {}
 
-    # Mất mạng thì nghỉ 5 phút mới hỏi lại, để trang không bị chậm ở mỗi lần bấm
-    paused = st.session_state.get("weather_failed")
-    if paused and datetime.now() - paused < timedelta(minutes=5):
-        weather, failed = {}, True
-    else:
-        with st.spinner("Đang xem thời tiết..."):
-            weather, failed = load_weather(places)
-        if failed:
-            st.session_state.weather_failed = datetime.now()
-        else:
-            st.session_state.pop("weather_failed", None)
+    weather, failed = fetch_weather(places)
 
     cards = []
     for number, day in enumerate(days, start=1):
@@ -4551,7 +4566,7 @@ def _pdf_minutes(activity):
         return 24 * 60
 
 
-def create_schedule_pdf(trip, days):
+def create_schedule_pdf(trip, days, packing=()):
     font, bold = _pdf_fonts()
     glyphs = pdfmetrics.getFont(font).face.charToGlyph
 
@@ -4766,6 +4781,32 @@ def create_schedule_pdf(trip, days):
         ]))
         cost_part += [Spacer(1, 12), balance]
     story.append(KeepTogether(cost_part))
+
+    # ---------- 4. Đồ mang đi ----------
+    def tick_box(done):
+        box = Drawing(10, 10)
+        box.add(Rect(.5, .5, 9, 9, fillColor=None, strokeColor=teal, strokeWidth=0.9))
+        if done:
+            box.add(PolyLine([2.4, 5.2, 4.3, 2.9, 7.8, 7.6], strokeColor=teal, strokeWidth=1.3))
+        return box
+
+    for group in dict.fromkeys(item["group"] for item in packing):
+        cells = []
+        for item in (item for item in packing if item["group"] == group):
+            more = "; ".join(part for part in (item["count"], item["why"]) if part)
+            cells.append([tick_box(item["done"]), [Paragraph(text(item["name"]) or "–", body)]
+                          + ([Paragraph(text(more), small)] if more else [])])
+        cells += [["", ""]] * (len(cells) % 2)
+        table = Table([cells[k] + cells[k + 1] for k in range(0, len(cells), 2)],
+                      colWidths=[width * share for share in (.045, .455, .045, .455)])
+        table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, -1), 0.5, rule),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        part = [Paragraph(group, style("pack_group", 9.5, face=bold, spaceBefore=9, spaceAfter=3, keepWithNext=1)), table]
+        if group == packing[0]["group"]:
+            part.insert(0, Paragraph("4. Đồ mang đi", section))
+        story.append(KeepTogether(part))
 
     # ---------- Chân trang ----------
     footer_name = f"{trip.get('name', '')} · {trip.get('destination', '')}"
@@ -6100,7 +6141,7 @@ def page_schedule(data):
     section_title("Xuất lịch trình")
 
     try:
-        pdf_file = create_schedule_pdf(trip, days)
+        pdf_file = create_schedule_pdf(trip, days, packing_list(trip, days, weather)[0])
 
         st.download_button(
             label="📥 Tải toàn bộ lịch trình (PDF)",
@@ -6113,6 +6154,9 @@ def page_schedule(data):
 
     except Exception as e:
         st.error(f"Không thể tạo file PDF: {e}")
+    st.caption("Cuối file PDF có danh sách đồ mang đi.")
+    st.button("🎒 Xem và sửa đồ mang đi", on_click=go_to_packing, args=(trip_id,))
+
     # ==================== THÊM HOẠT ĐỘNG ====================
     section_title("Thêm hoạt động mới")
 
@@ -6313,6 +6357,400 @@ def page_schedule(data):
 
             if len(ordered) > 1:
                 st.link_button("🧭 Mở đường đi cả ngày trên Google Maps", maps_directions(ordered))
+
+
+# ==================== ĐỒ MANG ĐI ====================
+# Món gợi ý được tính lại mỗi lần mở, theo thời tiết, nơi đến, vé và số ngày. Trong chuyến đi chỉ lưu:
+#   packing: món người dùng tự thêm [{"name"}]
+#   packing_marks: món đã xếp hoặc đã bỏ {tên món: {"group", "done", "hidden"}}
+PACK_OWN = "Đồ mình thêm"
+PACK_GROUPS = {"Theo chuyến này": "🧭", PACK_OWN: "✍️", "Giấy tờ và tiền": "🪪", "Quần áo": "👕",
+               "Vệ sinh cá nhân": "🧴", "Thuốc và sức khỏe": "💊", "Đồ điện tử": "🔌", "Đồ lặt vặt": "🎒"}
+PACK_MAX_OWN = 100
+
+# Nơi có biển, để gợi ý đồ tắm dù chưa thêm hoạt động nào (tên theo WEATHER_TOWNS)
+PACK_BEACH_TOWNS = {
+    "Hạ Long", "Cát Bà", "Đồ Sơn", "Cô Tô", "Vân Đồn", "Quan Lạn", "Sầm Sơn", "Cửa Lò", "Thiên Cầm", "Đồng Hới",
+    "Cồn Cỏ", "Lăng Cô", "Đà Nẵng", "Hội An", "Cù Lao Chàm", "Lý Sơn", "Sa Huỳnh", "Quy Nhơn", "Sông Cầu", "Tuy Hòa",
+    "Phú Yên", "Nha Trang", "Khánh Hòa", "Cam Ranh", "Vĩnh Hy", "Phan Rang", "Ninh Thuận", "Phan Thiết", "Mũi Né",
+    "Bình Thuận", "La Gi", "Phú Quý", "Vũng Tàu", "Hồ Tràm", "Côn Đảo", "Phú Quốc", "Nam Du", "Hà Tiên"}
+# Nơi trên cao, mát lạnh quanh năm: dùng khi chưa xem được thời tiết
+PACK_COOL_TOWNS = {"Sapa", "Sa Pa", "Y Tý", "Bắc Hà", "Tam Đảo", "Mẫu Sơn", "Sìn Hồ", "Tà Xùa", "Mộc Châu", "Đồng Văn",
+                   "Mèo Vạc", "Quản Bạ", "Mù Cang Chải", "Hoàng Su Phì", "Bà Nà", "Bạch Mã", "Măng Đen", "Đà Lạt", "Lâm Đồng"}
+
+
+# Từ khóa trong tên nơi chơi -> loại nơi, để gợi ý đồ cần mang; dấu ^ là phải đứng đầu tên
+PACK_KINDS = {
+    "bien": "biển|^bãi|^hòn|^vịnh|lặn|câu mực", "leo": "fansipan|núi|^đỉnh|leo|trekking|^đồi|hang múa|ngũ hành sơn|mẫu sơn",
+    "deo": "đèo|^dốc|cổng trời|cao nguyên đá", "thac": "^thác|^suối", "hang": "^hang|^động|bích động|địa đạo",
+    "rung": "vườn quốc gia|rừng|khu bảo tồn",
+    "song": "chợ nổi|sông|tràng an|tam cốc|kênh|^cù lao|^cồn|chèo|chèo thuyền|đi xuồng|kayak|^đầm|hẻm tu sản",
+    "chua": "^chùa|^đền|^đình|^lăng|^nhà thờ|^tòa thánh|^thiền viện|^phủ|^tháp|thánh địa|văn miếu",
+    "cho": "chợ|phố cổ|phố đi bộ", "cat": "đồi cát|trượt cát",
+    "canh": "ruộng bậc thang|săn mây|đồi chè|^bản|^làng|cao nguyên|thung lũng|cánh đồng|vườn hoa",
+}
+PACK_NOT_KIND = {"bien": "biển hồ|bãi đá", "leo": "đồi cát", "chua": "lăng cô", "cho": "chợ nổi"}
+
+
+def pack_kinds(name):
+    return [kind for kind, words in PACK_KINDS.items()
+            if _has_any(name, words) and not (kind in PACK_NOT_KIND and _has_any(name, PACK_NOT_KIND[kind]))]
+
+
+def famous_sights(places):
+    """Những nơi nổi tiếng nhất quanh từng nơi đến: {tên nơi đến: [tên điểm]}."""
+    modified = os.path.getmtime(POSITION_FILE) if os.path.exists(POSITION_FILE) else 0
+    found = {}
+    for town, point in dict.fromkeys(places.values()):
+        try:
+            sights = plan_candidates(tuple(point), modified)[0]
+        except ValueError:  # thiếu tệp vị trí
+            sights = []
+        near = [s for s in sights if s["rank"] <= 32 and distance_km(point, s["point"]) <= 45]
+        found[town] = [s["name"] for s in sorted(near, key=lambda s: s["rank"])[:8]]
+    return found
+
+
+def _pack_days(days):
+    text = ", ".join(f"{date.fromisoformat(day):%d/%m}" for day in days[:3])
+    return f"ngày {text}" + (" và vài ngày khác" if len(days) > 3 else "")
+
+
+def _wet_day(row):
+    return (row.get("precipitation_probability_max") or 0) >= 50 or (row.get("precipitation_sum") or 0) >= 1
+
+
+def packing_suggestions(trip, days, weather):
+    """Món nên mang của chuyến đi: [{"name", "group", "count", "why"}]."""
+    items = []
+
+    def add(group, name, why="", count=""):
+        items.append({"group": group, "name": name, "why": why, "count": count})
+
+    here = "Theo chuyến này"
+    places = weather_places(trip, days)
+    towns = {name for name, _ in places.values()}
+    points = [point for _, point in places.values()]
+    why_of = {}  # loại nơi -> lý do: nơi có trong lịch xét trước, rồi tới nơi nổi tiếng ở điểm đến
+    for day in days:
+        for activity in trip["schedule"].get(day) or []:
+            if activity.get("category") == "food":
+                continue
+            name = str(activity.get("name", ""))
+            for kind in pack_kinds(name):
+                why_of.setdefault(kind, f"lịch có {name}")
+            point = activity_position(activity)
+            if point:
+                points.append(point)
+    for town, sights in famous_sights(places).items():
+        for name in sights:
+            for kind in pack_kinds(name):
+                why_of.setdefault(kind, f"quanh {town} có {name}")
+
+    # ---------- Thời tiết ----------
+    lows = [(row["temperature_2m_min"], kind) for kind, row in weather.values()]
+    highs = [row["temperature_2m_max"] for _, row in weather.values()]
+    wet = [day for day in days if day in weather and weather[day][0] == "forecast"
+           and _wet_day(weather[day][1])]
+    often_wet = any(kind == "usual" and row["rainy"] >= .3 for kind, row in weather.values())
+    if wet:
+        add(here, "Áo mưa hoặc ô gấp", f"dự báo có mưa {_pack_days(wet)}")
+    elif often_wet:
+        add(here, "Áo mưa hoặc ô gấp", "dịp này mọi năm hay có mưa")
+    if lows:
+        low, kind = min(lows)
+        why = f"dự báo có lúc {low:.0f}°C" if kind == "forecast" else f"dịp này mọi năm khoảng {low:.0f}°C lúc lạnh nhất"
+        if low < 16:
+            add(here, "Áo ấm và áo giữ nhiệt", why)
+        elif low < 21:
+            add(here, "Áo khoác mỏng", why)
+        if low < 11:
+            add(here, "Khăn quàng, găng tay, mũ len", why)
+    else:
+        month = date.fromisoformat(days[0]).month
+        north_cold = month in (11, 12, 1, 2, 3) and any(point[0] > 16.3 for point in points)
+        if towns & PACK_COOL_TOWNS or north_cold:
+            add(here, "Áo ấm và áo giữ nhiệt", "nơi này mùa này có thể lạnh")
+    if not weather:
+        add(here, "Áo mưa hoặc ô gấp", "chưa xem được thời tiết nên mang cho chắc")
+
+    # ---------- Nơi chơi ----------
+    town = next((name for name, _ in places.values() if name in PACK_BEACH_TOWNS), None)
+    sea = why_of.get("bien") or (f"{town} có biển" if town else "")
+    warm = not highs or max(highs) >= 25
+    if sea and warm:
+        add(here, "Đồ bơi và khăn nhanh khô", sea)
+        add(here, "Dép đi nước", sea)
+        add(here, "Túi chống nước cho điện thoại", sea)
+    if (sea and warm) or (highs and max(highs) >= 28):
+        add(here, "Kem chống nắng, mũ, kính râm",
+            f"có ngày nóng {max(highs):.0f}°C" if highs and max(highs) >= 28 else "đi biển dễ bắt nắng")
+
+    def first(*wanted):
+        return next((why_of[kind] for kind in wanted if kind in why_of), "")
+
+    for name, why in (
+            ("Giày đi bộ chống trơn", first("leo", "thac", "hang", "rung")),
+            ("Đèn pin nhỏ", first("hang")),
+            ("Thuốc chống muỗi và côn trùng", first("rung", "song", "thac")),
+            ("Áo có tay, quần hoặc váy qua gối", first("chua")),
+            ("Khăn che mặt chắn cát", first("cat")),
+            ("Máy ảnh", first("canh")),
+            ("Túi vải để đi chợ, mua quà", first("cho"))):
+        if why:
+            add(here, name, why)
+
+    # ---------- Đi lại ----------
+    slots = trip_tickets(trip)
+    fly = any("flight" in slot for slot in slots)
+    if any(_island(point) is not None for point in points):
+        add(here, "Thuốc say tàu xe", "nơi này có thể phải đi tàu")
+    elif any("bus" in slot for slot in slots):
+        add(here, "Thuốc say tàu xe", "chuyến này đi xe khách")
+    elif "deo" in why_of:
+        add(here, "Thuốc say tàu xe", f"đường đèo, {why_of['deo']}")
+    if any("bus" in slot for slot in slots):
+        add(here, "Gối cổ, bịt mắt", "chuyến này đi xe khách")
+
+    # ---------- Món chuyến nào cũng cần ----------
+    papers = "Giấy tờ và tiền"
+    add(papers, "Căn cước hoặc hộ chiếu", "bản chính, cần khi lên máy bay và nhận phòng" if fly else "cần khi nhận phòng")
+    if int(trip.get("members", 1) or 1) > 1:
+        add(papers, "Giấy khai sinh của trẻ", "nếu có trẻ dưới 14 tuổi đi cùng")
+    add(papers, "Vé, mã đặt phòng", "chụp lại để mất mạng vẫn xem được")
+    add(papers, "Tiền mặt và thẻ ngân hàng")
+    add(papers, "Bằng lái xe", "nếu tự lái hoặc thuê xe máy")
+    add(papers, "Thẻ bảo hiểm y tế")
+
+    sets = min(len(days), 5)
+    add("Quần áo", "Quần áo", "đi dài ngày thì giặt giữa chừng" if len(days) > sets else "", f"{sets} bộ mỗi người")
+    add("Quần áo", "Đồ lót và tất", "", f"{min(len(days) + 1, 7)} bộ mỗi người")
+    add("Quần áo", "Đồ ngủ")
+    add("Quần áo", "Giày hoặc dép đi thoải mái")
+
+    for name in ("Bàn chải và kem đánh răng", "Sữa tắm, dầu gội gói nhỏ", "Khăn mặt", "Đồ dùng cá nhân khác"):
+        add("Vệ sinh cá nhân", name, "băng vệ sinh, dao cạo, mỹ phẩm, kính áp tròng" if name.startswith("Đồ dùng") else "")
+    add("Thuốc và sức khỏe", "Thuốc đang uống hằng ngày", "nếu có, mang dư vài ngày")
+    add("Thuốc và sức khỏe", "Thuốc hạ sốt, đau bụng, dị ứng")
+    add("Thuốc và sức khỏe", "Băng cá nhân")
+    add("Thuốc và sức khỏe", "Khẩu trang, nước rửa tay")
+    add("Đồ điện tử", "Điện thoại và dây sạc")
+    add("Đồ điện tử", "Sạc dự phòng",
+        "đi máy bay: để trong hành lý xách tay, tối đa 2 cục, mỗi cục không quá 100Wh" if fly else "")
+    add("Đồ điện tử", "Tai nghe")
+    add("Đồ lặt vặt", "Bình nước")
+    add("Đồ lặt vặt", "Balo hoặc túi nhỏ đi chơi trong ngày")
+    add("Đồ lặt vặt", "Túi đựng quần áo bẩn")
+    return items
+
+
+def packing_marks(trip):
+    marks = trip.get("packing_marks")
+    return {name: mark for name, mark in marks.items() if isinstance(mark, dict)} if isinstance(marks, dict) else {}
+
+
+def own_packing(trip):
+    """Tên các món người dùng tự thêm."""
+    saved = trip.get("packing")
+    return [item["name"] for item in saved if isinstance(item, dict) and isinstance(item.get("name"), str)
+            and item["name"]] if isinstance(saved, list) else []
+
+
+def packing_list(trip, days, weather):
+    """(các món cần mang, tên các món đã bỏ). Mỗi món có thêm "done"."""
+    marks = packing_marks(trip)
+    items = [{"group": PACK_OWN, "name": name, "why": "", "count": ""} for name in own_packing(trip)]
+    own = {item["name"] for item in items}
+    items += [item for item in packing_suggestions(trip, days, weather) if item["name"] not in own]
+    # Món đã xếp rồi thì vẫn giữ, dù thời tiết hay lịch đổi làm nó không còn được gợi ý
+    known = {item["name"] for item in items}
+    items += [{"group": mark["group"], "name": name, "why": "", "count": ""} for name, mark in marks.items()
+              if name not in known and mark.get("done") and mark.get("group") in PACK_GROUPS and mark["group"] != PACK_OWN]
+    for item in items:
+        item["done"] = bool(marks.get(item["name"], {}).get("done"))
+    hidden = [name for name, mark in marks.items() if mark.get("hidden")]
+    items = [item for item in items if item["name"] not in hidden]
+    order = list(PACK_GROUPS)
+    return sorted(items, key=lambda item: order.index(item["group"])), hidden
+
+
+def _change_packing(trip_id, change):
+    """Sửa danh sách trên dữ liệu mới nhất rồi lưu."""
+    data = load_data()
+    trip = next((t for t in data["trips"] if t["id"] == trip_id), None)
+    if trip:
+        trip["packing_marks"] = packing_marks(trip)
+        change(trip)
+        save_data(data)
+
+
+def _tick_packing(trip_id, name, group, key):
+    done = bool(st.session_state.get(key))
+
+    def change(trip):
+        trip["packing_marks"][name] = {"group": group, "done": done, "hidden": False}
+    _change_packing(trip_id, change)
+
+
+def _hide_packing(trip_id, groups, key):
+    chosen = set(st.session_state.get(key) or [])
+
+    def change(trip):
+        own, marks = own_packing(trip), trip["packing_marks"]
+        # Món tự thêm thì xóa hẳn; món gợi ý thì chỉ ẩn, để còn lấy lại được
+        trip["packing"] = [{"name": name} for name in own if name not in chosen]
+        for name in list(marks):
+            if marks[name].get("hidden") and name not in chosen or name in own and name in chosen:
+                del marks[name]
+        for name in chosen - set(own) - set(marks) | {n for n in chosen & set(marks) if not marks[n].get("hidden")}:
+            marks[name] = {"group": groups.get(name, "Đồ lặt vặt"), "done": False, "hidden": True}
+    _change_packing(trip_id, change)
+
+
+def _add_packing(trip_id, shown, hidden, key):
+    typed = str(st.session_state.get(key) or "")
+    names = list(dict.fromkeys(" ".join(part.split())[:80] for part in re.split(r"[,;\n]", typed) if part.strip()))
+    if not names:
+        st.session_state.packing_note = ("warning", "Bạn gõ tên món cần thêm trước nhé.")
+        return
+    visible = {name.casefold() for name in shown}
+    away = {name.casefold(): name for name in hidden}
+    added, old, full = [], [], []
+
+    def change(trip):
+        own = own_packing(trip)
+        for name in names:
+            if name.casefold() in visible:
+                old.append(name)
+            elif name.casefold() in away:
+                trip["packing_marks"].pop(away[name.casefold()], None)  # món gợi ý đã bỏ: lấy lại
+                added.append(name)
+            elif len(own) >= PACK_MAX_OWN:
+                full.append(name)
+            else:
+                own.append(name)
+                visible.add(name.casefold())
+                added.append(name)
+        trip["packing"] = [{"name": name} for name in own]
+    _change_packing(trip_id, change)
+    said = []
+    if added:
+        said.append(f"Đã thêm: {', '.join(added)}.")
+    if old:
+        said.append(f"Đã có sẵn trong danh sách: {', '.join(old)}.")
+    if full:
+        said.append(f"Mỗi chuyến chỉ thêm được {PACK_MAX_OWN} món.")
+    st.session_state.packing_note = ("success" if added else "info", " ".join(said))
+
+
+def _plain(text):
+    """Để tên món người dùng gõ không bị hiểu thành Markdown."""
+    return re.sub(r"([\\`*_{}\[\]()#+.!|$:~<>-])", r"\\\1", str(text))
+
+
+def page_packing(data):
+    hero("nui", "Đồ mang đi", "Gợi ý sẵn theo thời tiết và điểm nổi tiếng ở nơi bạn đến. Thêm món của mình, xếp xong món nào thì đánh dấu món đó.")
+    guest_notice()
+    if not data.get("trips"):
+        st.info("Chưa có chuyến đi. Bạn tạo chuyến đi trước, ứng dụng sẽ gợi ý đồ cần mang.")
+        st.button("➕ Tạo chuyến đi mới", type="primary", on_click=go_to_trips)
+        return
+
+    names = {t["id"]: f"{t['name']} ({t['destination']})" for t in data["trips"]}
+    coming = sorted((t for t in data["trips"] if trip_status(t) != "Đã kết thúc"), key=lambda t: t["start_date"])
+    trip_id = st.selectbox("✈️ Chọn chuyến đi", list(names), format_func=names.get, key="packing_trip_select",
+                           index=list(names).index(coming[0]["id"]) if coming else 0)
+    trip = next(t for t in data["trips"] if t["id"] == trip_id)
+    days = get_trip_days(trip)
+    if not days:
+        st.warning("Chuyến đi chưa có ngày hợp lệ.")
+        return
+    if not isinstance(trip.get("schedule"), dict):
+        trip["schedule"] = {}
+    for day in days:
+        if not isinstance(trip["schedule"].get(day), list):
+            trip["schedule"][day] = []
+
+    places = weather_places(trip, days)
+    weather, failed = fetch_weather(places) if places and days[-1] >= str(date.today()) else ({}, False)
+    items, hidden = packing_list(trip, days, weather)
+    done = sum(item["done"] for item in items)
+
+    stats = [("Đã xếp", f"{done}/{len(items)} món"), ("Số ngày", len(days)), ("Thành viên", f"{int(trip.get('members', 1) or 1)} người")]
+    if weather:
+        rows = [row for _, row in weather.values()]
+        stats.append(("Nhiệt độ", f"{min(r['temperature_2m_min'] for r in rows):.0f}–{max(r['temperature_2m_max'] for r in rows):.0f}°C"))
+    stats_strip(stats)
+    if items:
+        st.progress(done / len(items))
+    if items and done == len(items):
+        st.success("Đã xếp đủ đồ. Chúc bạn đi vui!")
+    if failed:
+        st.warning("Chưa xem được thời tiết nên gợi ý có thể thiếu. Bạn mở lại trang này sau ít phút nhé.")
+    elif not places:
+        st.info("Chưa biết chuyến này đi đâu nên chỉ gợi ý được món cơ bản. Hãy sửa điểm đến thành tên tỉnh hoặc nơi du lịch.")
+
+    # ==================== CĂN CỨ GỢI Ý ====================
+    facts = [f"<b>Nổi tiếng quanh {html.escape(town)}:</b> {html.escape(', '.join(sights[:5]))}."
+             for town, sights in famous_sights(places).items() if sights]
+    for kind, lead in (("forecast", "Dự báo"), ("usual", "Mọi năm dịp này")):
+        rows = {day: row for day, (how, row) in weather.items() if how == kind}
+        if not rows:
+            continue
+        low = min(row["temperature_2m_min"] for row in rows.values())
+        high = max(row["temperature_2m_max"] for row in rows.values())
+        wet = [day for day in days if day in rows and _wet_day(rows[day])]
+        rain = (f"có mưa {_pack_days(wet)}" if wet else "ít khả năng mưa") if kind == "forecast" else \
+            f"khoảng {sum(row['rainy'] for row in rows.values()) / len(rows) * 10:.0f}/10 ngày có mưa"
+        facts.append(f"<b>{lead}</b> {_pack_days(sorted(rows))}: {low:.0f}–{high:.0f}°C, {rain}.")
+    if facts:
+        show_html('<div class="addr-tip"><div class="l">Gợi ý dựa vào</div>'
+                  + "".join(f'<div class="v">{fact}</div>' for fact in facts) + "</div>")
+
+    # ==================== TỰ THÊM ====================
+    section_title("Thêm món của bạn")
+    key = f"packing_new_{trip_id}"
+    with st.form("add_packing", clear_on_submit=True):
+        c1, c2 = st.columns([4, 1], vertical_alignment="bottom")
+        c1.text_input("Tên món", key=key, placeholder="VD: đồ ăn vặt, bài tây, loa nhỏ",
+                      help="Thêm nhiều món một lúc thì cách nhau bằng dấu phẩy.")
+        c2.form_submit_button("➕ Thêm", type="primary", use_container_width=True, on_click=_add_packing,
+                              args=(trip_id, [item["name"] for item in items], hidden, key))
+    if "packing_note" in st.session_state:
+        kind, note = st.session_state.pop("packing_note")
+        getattr(st, kind)(_plain(note))
+
+    # ==================== DANH SÁCH ====================
+    section_title("Danh sách đồ")
+    groups = [(group, [item for item in items if item["group"] == group]) for group in PACK_GROUPS]
+    groups = [(group, mine) for group, mine in groups if mine]
+    # Chia vào hai cột sao cho cao gần bằng nhau
+    sides, heights = ([], []), [0, 0]
+    for group, mine in groups:
+        side = heights.index(min(heights))
+        sides[side].append((group, mine))
+        heights[side] += len(mine) + 2
+    for col, side in zip(st.columns(2), sides):
+        with col:
+            for group, mine in side:
+                with st.container(border=True, key=f"pack_group_{list(PACK_GROUPS).index(group)}"):
+                    show_html(f'<div class="pack-head"><b>{PACK_GROUPS[group]} {group}</b>'
+                              f'<span>{sum(item["done"] for item in mine)}/{len(mine)}</span></div>')
+                    for item in mine:
+                        tick = f"pack_{trip_id}_{hashlib.md5(item['name'].encode()).hexdigest()[:12]}"
+                        st.session_state[tick] = item["done"]
+                        more = "; ".join(part for part in (item["count"], item["why"]) if part)
+                        st.checkbox(_plain(item["name"]) + (f" :gray[({_plain(more)})]" if more else ""), key=tick,
+                                    on_change=_tick_packing, args=(trip_id, item["name"], group, tick))
+
+    key = f"packing_hidden_{trip_id}"
+    st.session_state[key] = hidden
+    st.multiselect("Món không cần mang", [item["name"] for item in items] + hidden, key=key,
+                   placeholder="Chọn món muốn bỏ khỏi danh sách", on_change=_hide_packing,
+                   args=(trip_id, {item["name"]: item["group"] for item in items}, key),
+                   help="Món gợi ý đã bỏ nằm ở đây, bấm dấu x để lấy lại. Món bạn tự thêm thì bị xóa hẳn.")
+    st.caption("Danh sách này cũng nằm ở cuối file PDF lịch trình. Gợi ý tự đổi theo dự báo thời tiết và hoạt động trong lịch.")
+    st.button("📅 Đến trang Lập lịch trình để tải PDF", on_click=go_to_schedule, args=(trip_id,))
 
 
 # ==================== CON DẤU HỘ CHIẾU ====================
@@ -7342,6 +7780,7 @@ page = st.sidebar.radio(
     [
         "🏠 Trang chủ",
         "🔍 Khám phá địa điểm",
+        "🎒 Đồ mang đi",
         "📋 Chuyến đi của tôi",
         "📅 Lập lịch trình",
         "🛂 Hộ chiếu Việt Nam",
@@ -7367,6 +7806,9 @@ elif page == "📋 Chuyến đi của tôi":
 
 elif page == "📅 Lập lịch trình":
     page_schedule(data)
+
+elif page == "🎒 Đồ mang đi":
+    page_packing(data)
 
 elif page == "🛂 Hộ chiếu Việt Nam":
     page_passport(data)
