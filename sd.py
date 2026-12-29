@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import importlib.util
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -69,6 +70,12 @@ PHOTO_DIR = "anh_ky_niem"
 MAX_PHOTOS = 6            # số ảnh trong mỗi kỷ niệm
 MAX_ACCOUNT_PHOTOS = 60   # số ảnh của mỗi tài khoản, để không đầy chỗ lưu miễn phí
 PHOTO_SIDE = 1280         # ảnh được thu nhỏ về tối đa ngần này điểm ảnh mỗi cạnh
+# Video trong kỷ niệm: mỗi kỷ niệm 1 video, được cắt ngắn và nén lại để không đầy chỗ lưu miễn phí
+CLIP_SECONDS = 30
+CLIP_SIDE = 854           # cạnh dài của video sau khi nén
+CLIP_MAX_BYTES = 6_000_000
+MAX_ACCOUNT_CLIPS = 8     # số video của mỗi tài khoản
+CLIP_TYPES = {"mp4": "mov", "mov": "mov", "m4v": "mov", "3gp": "mov", "webm": "matroska"}  # đuôi tệp: cách đọc
 LOGIN_COOKIE = "travel_planner_login"
 LOGIN_DAYS = 30
 
@@ -244,15 +251,16 @@ def shrink_photo(raw):
         return None
 
 
-def _photo_path(photo_id):
-    return os.path.join(PHOTO_DIR, f"{uuid.UUID(str(photo_id))}.jpg")
+def _photo_path(photo_id, tail="jpg"):
+    return os.path.join(PHOTO_DIR, f"{uuid.UUID(str(photo_id))}.{tail}")
 
 
-def add_photo(body, photo_id=None):
+def add_photo(body, photo_id=None, tail="jpg"):
+    """Lưu một ảnh, hoặc một video khi tail là "mp4"; trả về mã của tệp."""
     photo_id = str(uuid.UUID(photo_id)) if photo_id else str(uuid.uuid4())
     if not DATABASE_URL:
         os.makedirs(PHOTO_DIR, exist_ok=True)
-        with open(_photo_path(photo_id), "wb") as f:
+        with open(_photo_path(photo_id, tail), "wb") as f:
             f.write(body)
         return photo_id
     user = current_user()
@@ -267,23 +275,33 @@ def add_photo(body, photo_id=None):
     return photo_id
 
 
-@st.cache_data(max_entries=150, show_spinner=False)
-def _account_photo(user_id, photo_id):
+def _account_file(user_id, photo_id):
     with _db() as conn:
         row = conn.execute("SELECT body FROM tp_photos WHERE id = %s AND user_id = %s",
                            (photo_id, user_id)).fetchone()
     return bytes(row[0]) if row else None
 
 
-def read_photo(photo_id):
+@st.cache_data(max_entries=150, show_spinner=False)
+def _account_photo(user_id, photo_id):
+    return _account_file(user_id, photo_id)
+
+
+@st.cache_data(max_entries=10, show_spinner=False)
+def _account_clip(user_id, clip_id):
+    """Video nặng hơn ảnh nhiều, nên chỉ giữ sẵn vài cái trong bộ nhớ."""
+    return _account_file(user_id, clip_id)
+
+
+def read_photo(photo_id, tail="jpg"):
     try:
         if not DATABASE_URL:
-            with open(_photo_path(photo_id), "rb") as f:
+            with open(_photo_path(photo_id, tail), "rb") as f:
                 return f.read()
         user = current_user()
         if not user:
             return st.session_state.get("guest_photos", {}).get(photo_id)
-        return _account_photo(user["id"], str(uuid.UUID(str(photo_id))))
+        return (_account_photo if tail == "jpg" else _account_clip)(user["id"], str(uuid.UUID(str(photo_id))))
     except (OSError, ValueError, StorageError):
         return None
 
@@ -292,7 +310,9 @@ def delete_photos(photo_ids):
     for photo_id in photo_ids:
         try:
             if not DATABASE_URL:
-                os.remove(_photo_path(photo_id))
+                for path in (_photo_path(photo_id), _photo_path(photo_id, "mp4")):
+                    if os.path.exists(path):
+                        os.remove(path)
             elif not current_user():
                 st.session_state.get("guest_photos", {}).pop(photo_id, None)
             else:
@@ -307,6 +327,59 @@ def photo_room(passport):
     """Còn thêm được bao nhiêu ảnh nữa."""
     used = sum(len(m.get("photos", [])) for m in passport["memories"])
     return max(0, MAX_ACCOUNT_PHOTOS - used) if DATABASE_URL else 10_000
+
+
+def clip_room(passport):
+    """Còn thêm được bao nhiêu video nữa."""
+    used = sum(bool(m.get("video")) for m in passport["memories"])
+    return max(0, MAX_ACCOUNT_CLIPS - used) if DATABASE_URL else 10_000
+
+
+def can_make_video():
+    return importlib.util.find_spec("imageio_ffmpeg") is not None
+
+
+def shrink_clip(file, name, start=0):
+    """Lấy tối đa 30 giây từ giây thứ start, nén thành MP4 nhỏ và bỏ thông tin kèm theo (như nơi quay).
+    Trả về (nội dung, số giây), hoặc None nếu không đọc được."""
+    import imageio_ffmpeg
+    kind = CLIP_TYPES.get(name.rsplit(".", 1)[-1].lower())
+    if not kind:
+        return None
+    program = imageio_ffmpeg.get_ffmpeg_exe()
+    quiet = {"stdin": subprocess.DEVNULL, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = os.path.join(folder, "goc"), os.path.join(folder, "video.mp4")
+        file.seek(0)
+        with open(source, "wb") as f:
+            shutil.copyfileobj(file, f)
+        # Chỉ đọc đúng loại video đã cho phép và chỉ đọc tệp trên máy
+        command = [program, "-y", "-loglevel", "error", "-threads", "2", "-protocol_whitelist", "file", "-f", kind,
+                   "-ss", str(start), "-i", source, "-t", str(CLIP_SECONDS), "-map", "0:v:0", "-map", "0:a:0?",
+                   "-map_metadata", "-1", "-map_chapters", "-1",
+                   "-vf", f"scale='if(gt(iw,ih),min({CLIP_SIDE},iw),-2)':'if(gt(iw,ih),-2,min({CLIP_SIDE},ih))',"
+                          "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                   "-fpsmax", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-maxrate", "900k",
+                   "-bufsize", "1800k", "-threads", "2", "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+                   "-movflags", "+faststart", target]
+        try:
+            done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300, **quiet)
+            if done.returncode or not os.path.exists(target):
+                print("Lỗi nén video:", done.stderr.decode("utf-8", "replace")[-400:])
+                return None
+            about = subprocess.run([program, "-i", target], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   timeout=30, **quiet).stderr.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        length = re.search(r"Duration: (\d+):(\d+):([\d.]+)", about)
+        seconds = round(int(length[1]) * 3600 + int(length[2]) * 60 + float(length[3])) if length else 0
+        with open(target, "rb") as f:
+            body = f.read()
+    return (body, max(1, seconds)) if length and "Video:" in about and is_clip(body) else None
+
+
+def is_clip(body):
+    return bool(body) and len(body) <= CLIP_MAX_BYTES and body[4:8] == b"ftyp"
 
 
 # ----- Tài khoản -----
@@ -417,7 +490,7 @@ def start_login(user, remember):
     if recovery:
         st.session_state["new_recovery"] = recovery
     if guest:
-        merge_into_current(guest["trips"], guest["passport"], guest["photos"].get)
+        merge_into_current(guest["trips"], guest["passport"], guest["photos"].get, guest["photos"].get)
     if remember:
         token = secrets.token_urlsafe(32)
         with _db() as conn:
@@ -504,9 +577,9 @@ def _good_trip(trip):
                     for day, rows in trip.get("schedule", {}).items()))
 
 
-def merge_into_current(trips, passport, photo_of):
+def merge_into_current(trips, passport, photo_of, clip_of):
     """Thêm chuyến đi, con dấu và kỷ niệm vào dữ liệu đang có; cái nào có rồi thì giữ nguyên.
-    photo_of(mã ảnh) trả về nội dung ảnh. Trả về (số chuyến, số con dấu, số kỷ niệm) đã thêm."""
+    photo_of(mã ảnh) và clip_of(mã video) trả về nội dung tệp. Trả về (số chuyến, số con dấu, số kỷ niệm) đã thêm."""
     data, mine = load_data(), load_passport()
     known = {t.get("id") for t in data["trips"]}
     new_trips = [t for t in (trips or {}).get("trips", []) if _good_trip(t) and t["id"] not in known]
@@ -529,9 +602,17 @@ def merge_into_current(trips, passport, photo_of):
                     photos.append(add_photo(body, str(photo_id)))
                 except ValueError:
                     continue
+        clip, video = memory.get("video"), None
+        if isinstance(clip, dict) and clip_room(mine):
+            body = clip_of(clip.get("id"))
+            if is_clip(body):
+                try:
+                    video = {"id": add_photo(body, str(clip["id"]), "mp4"), "seconds": int(clip.get("seconds") or 0)}
+                except (ValueError, TypeError):
+                    video = None
         mine["memories"].append({
             "id": str(memory.get("id") or uuid.uuid4()), "province": memory["province"], "date": memory["date"],
-            "photos": photos, **{k: str(memory.get(k) or "") for k in ("place", "text", "trip", "created")}})
+            "photos": photos, "video": video, **{k: str(memory.get(k) or "") for k in ("place", "text", "trip", "created")}})
         mine["stamps"].setdefault(memory["province"], memory["date"])
         added += 1
     if new_trips:
@@ -551,6 +632,10 @@ def make_backup():
                 body = read_photo(photo_id)
                 if body:
                     pack.writestr(f"anh/{photo_id}.jpg", body)
+            clip = memory.get("video")
+            body = read_photo(clip["id"], "mp4") if clip else None
+            if body:
+                pack.writestr(f"video/{clip['id']}.mp4", body)
     return out.getvalue()
 
 
@@ -568,7 +653,8 @@ def restore_backup(file):
                 raise ValueError
             return merge_into_current(
                 trips, passport,
-                lambda photo_id: shrink_photo(pack.read(f"anh/{photo_id}.jpg")) if f"anh/{photo_id}.jpg" in names else None)
+                lambda photo_id: shrink_photo(pack.read(f"anh/{photo_id}.jpg")) if f"anh/{photo_id}.jpg" in names else None,
+                lambda clip_id: pack.read(f"video/{clip_id}.mp4") if f"video/{clip_id}.mp4" in names else None)
     except (zipfile.BadZipFile, KeyError, ValueError, TypeError, AttributeError) as error:
         raise ValueError("Tệp này không phải tệp sao lưu của Travel Planner.") from error
 
@@ -6404,7 +6490,7 @@ def show_video_maker(memories, stamps):
     if not with_photos:
         st.info("Khi có kỷ niệm kèm ảnh, bạn ghép được ảnh thành video ở đây.")
         return
-    if importlib.util.find_spec("imageio_ffmpeg") is None:
+    if not can_make_video():
         st.info("Máy này chưa có phần tạo video. Bạn mở cửa sổ lệnh, chạy dòng dưới đây một lần, rồi mở lại ứng dụng.")
         st.code("python -m pip install imageio-ffmpeg", language=None)
         return
@@ -6587,6 +6673,55 @@ def _delete_memory(memory_id):
     save_passport(passport)
     for memory in gone:
         delete_photos(memory.get("photos", []))
+        if memory.get("video"):
+            delete_photos([memory["video"]["id"]])
+
+
+def _delete_clip(memory_id):
+    passport, gone = load_passport(), []
+    for memory in passport["memories"]:
+        if memory["id"] == memory_id and memory.get("video"):
+            gone.append(memory.pop("video")["id"])
+    save_passport(passport)
+    delete_photos(gone)
+
+
+def clip_picker(passport, key=None):
+    """Ô chọn video và giây bắt đầu; trả về (tệp hoặc None, giây bắt đầu)."""
+    if not can_make_video():
+        st.caption("Muốn lưu video trên máy này, bạn mở cửa sổ lệnh, chạy một lần dòng "
+                   "`python -m pip install imageio-ffmpeg`, rồi mở lại ứng dụng.")
+        return None, 0
+    if not clip_room(passport):
+        st.caption(f"Bạn đã lưu đủ {MAX_ACCOUNT_CLIPS} video. Muốn thêm video mới thì xóa bớt video cũ nhé.")
+        return None, 0
+    c1, c2 = st.columns([3, 1])
+    file = c1.file_uploader(f"Video (1 video, giữ tối đa {CLIP_SECONDS} giây)", type=list(CLIP_TYPES),
+                            key=f"{key}_file" if key else None,
+                            help="Video được nén nhỏ lại để đỡ tốn chỗ, nên bạn vẫn nên giữ bản gốc.")
+    start = c2.number_input("Lấy từ giây thứ", min_value=0, max_value=3600, value=0, step=1,
+                            key=f"{key}_start" if key else None,
+                            help=f"Video dài hơn {CLIP_SECONDS} giây thì chỉ giữ {CLIP_SECONDS} giây tính từ đây.")
+    return file, int(start)
+
+
+def save_clip(file, start):
+    """Nén rồi lưu video; trả về ({"id", "seconds"}, lỗi)."""
+    slot = _video_slot()
+    if not slot.acquire(timeout=20):
+        return None, "Đang có một video khác được xử lý. Bạn đợi một chút rồi bấm lại nhé."
+    try:
+        with st.spinner("Đang nén video, có thể mất một hai phút..."):
+            made = shrink_clip(file, file.name, start)
+    finally:
+        slot.release()
+    if not made:
+        return None, ("Chưa đọc được video này. Bạn thử video khác, hoặc giảm số ở ô \"Lấy từ giây thứ\" "
+                      "nếu video ngắn hơn số đó.")
+    try:
+        return {"id": add_photo(made[0], tail="mp4"), "seconds": made[1]}, None
+    except (StorageError, OSError) as error:
+        return None, f"Chưa lưu được video. {error}"
 
 
 def show_province_panel(passport, province):
@@ -6626,10 +6761,11 @@ def memory_form(data, passport, province):
             text = st.text_area("Vài dòng kỷ niệm", placeholder="Hôm đó trời thế nào, đi với ai, ăn món gì ngon?", max_chars=2000)
             files = st.file_uploader(f"Ảnh (tối đa {MAX_PHOTOS} ảnh, loại JPG, PNG hoặc WEBP)",
                                      type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
+            clip, start = clip_picker(passport)
             if st.form_submit_button("💾 Lưu kỷ niệm", type="primary"):
                 files = files or []
-                if not text.strip() and not files:
-                    st.error("Bạn viết vài dòng hoặc chọn ít nhất một ảnh nhé.")
+                if not text.strip() and not files and not clip:
+                    st.error("Bạn viết vài dòng, hoặc chọn ảnh hay video nhé.")
                     return
                 if len(files) > MAX_PHOTOS:
                     st.error(f"Mỗi kỷ niệm có tối đa {MAX_PHOTOS} ảnh. Bạn chọn lại nhé.")
@@ -6641,6 +6777,10 @@ def memory_form(data, passport, province):
                 if None in photos:
                     st.error("Có tệp không mở được: " + ", ".join(f.name for f, p in zip(files, photos) if p is None))
                     return
+                video, problem = save_clip(clip, start) if clip else (None, None)
+                if problem:
+                    st.error(problem)
+                    return
                 try:
                     ids = [add_photo(photo) for photo in photos]
                 except (StorageError, OSError) as error:
@@ -6648,7 +6788,8 @@ def memory_form(data, passport, province):
                     return
                 passport["memories"].append({
                     "id": str(uuid.uuid4()), "province": province, "place": place.strip(), "date": str(day),
-                    "text": text.strip(), "trip": trip, "photos": ids, "created": datetime.now().isoformat()})
+                    "text": text.strip(), "trip": trip, "photos": ids, "video": video,
+                    "created": datetime.now().isoformat()})
                 if province not in passport["stamps"]:
                     passport["stamps"][province] = str(day)
                     st.session_state["passport_new"] = province
@@ -6673,16 +6814,32 @@ def show_memory(memory):
                 col.image(photo, use_container_width=True)
         if len(photos) < len(memory.get("photos", [])):
             st.caption("Có ảnh chưa mở được.")
+        clip = memory.get("video")
+        # Bấm mới tải video, để trang mở nhanh và đỡ tốn dung lượng truyền miễn phí
+        if clip and st.toggle(f"▶️ Xem video ({clip.get('seconds', 0)} giây)", key=f"m_play_{memory['id']}"):
+            body = read_photo(clip["id"], "mp4")
+            if body:
+                st.columns([3, 2])[0].video(body, format="video/mp4")
+            else:
+                st.caption("Video chưa mở được, bạn thử lại sau ít phút nhé.")
         c1, c2, _ = st.columns([1, 1, 3])
         with c1.popover("✏️ Sửa", use_container_width=True):
             place = st.text_input("Nơi bạn đã ghé", memory.get("place", ""), max_chars=100, key=f"m_place_{memory['id']}")
             text = st.text_area("Kỷ niệm", memory.get("text", ""), max_chars=2000, key=f"m_text_{memory['id']}")
+            file, start = (None, 0) if clip else clip_picker(load_passport(), f"m_clip_{memory['id']}")
             if st.button("💾 Lưu", key=f"m_save_{memory['id']}", type="primary"):
-                memory.update(place=place.strip(), text=text.strip())
-                save_passport(load_passport_with(memory))
-                st.rerun()
+                video, problem = save_clip(file, start) if file else (clip, None)
+                if problem:
+                    st.error(problem)
+                else:
+                    memory.update(place=place.strip(), text=text.strip(), video=video)
+                    save_passport(load_passport_with(memory))
+                    st.rerun()
+            if clip:
+                st.button("Xóa video, giữ lại kỷ niệm", key=f"m_noclip_{memory['id']}", on_click=_delete_clip,
+                          args=(memory["id"],))
         with c2.popover("🗑️ Xóa", use_container_width=True):
-            st.write("Xóa kỷ niệm này cùng ảnh? Xóa rồi không lấy lại được.")
+            st.write("Xóa kỷ niệm này cùng ảnh và video? Xóa rồi không lấy lại được.")
             st.button("Xóa hẳn", key=f"m_del_{memory['id']}", type="primary", on_click=_delete_memory, args=(memory["id"],))
 
 
@@ -6698,7 +6855,7 @@ def page_passport(data):
     stamps = {p: d for p, d in passport["stamps"].items() if p in DESTINATIONS}
     memories = passport["memories"]
     hero("lang", "Hộ chiếu Việt Nam", "Đi tới đâu, đóng dấu tới đó. Mỗi tỉnh, thành có một con dấu của riêng mình.")
-    guest_notice("con dấu, ảnh và kỷ niệm")
+    guest_notice("con dấu, ảnh, video và kỷ niệm")
 
     done = len(stamps)
     stats_strip([
@@ -6817,7 +6974,7 @@ def _login_forms():
 
 def _backup_box():
     section_title("Sao lưu")
-    st.write("Tải chuyến đi, con dấu, kỷ niệm và ảnh về máy trong một tệp. Tệp này cũng dùng để chuyển dữ liệu "
+    st.write("Tải chuyến đi, con dấu, kỷ niệm, ảnh và video về máy trong một tệp. Tệp này cũng dùng để chuyển dữ liệu "
              "từ máy của bạn lên web, hoặc ngược lại.")
     c1, c2 = st.columns(2, gap="large")
     with c1:
@@ -6874,7 +7031,7 @@ def page_account():
                 else:
                     st.success("Đã đổi mật khẩu. Lần sau mở trang, máy nào cũng cần đăng nhập lại.")
         with st.expander("🗑️ Xóa tài khoản"), st.form("delete_account"):
-            st.write("Xóa tài khoản sẽ xóa hết chuyến đi, con dấu, kỷ niệm và ảnh. Xóa rồi không lấy lại được.")
+            st.write("Xóa tài khoản sẽ xóa hết chuyến đi, con dấu, kỷ niệm, ảnh và video. Xóa rồi không lấy lại được.")
             password = st.text_input("Mật khẩu", type="password", key="delete_password")
             sure = st.checkbox("Tôi muốn xóa hết")
             if st.form_submit_button("Xóa tài khoản"):
