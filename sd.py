@@ -2634,13 +2634,71 @@ APP_CSS = """
 [data-testid="stExpander"] summary p { font-weight: 600; font-size: 16px; }
 .foot { text-align: center; font-size: 13px; color: var(--chu-phu); padding-top: 34px; }
 
+/* ===== Mỗi trang một màu: --p màu chính, --pd màu đậm, --bg màu nền ===== */
+[class*="st-key-qa"] button { min-height: 84px !important; border-radius: 18px !important; }
+[class*="st-key-qa"] button p { font-size: 18px !important; font-weight: 700 !important; }
+.hero { position: relative; }
+:root { --p:#D23B25; --pd:#8E1F10; --bg:#FFF6EE; }
+.stApp { background: var(--bg); }
+body:has(.pg-explore) { --p:#B45F00; --pd:#7A4300; --bg:#FFF8E6; }
+body:has(.pg-trips) { --p:#2F8542; --pd:#17502A; --bg:#F1F9EE; }
+body:has(.pg-schedule) { --p:#0E7FB3; --pd:#0A4A6B; --bg:#EDF8FD; }
+body:has(.pg-packing) { --p:#0B8278; --pd:#07504A; --bg:#EAF8F5; }
+body:has(.pg-passport) { --p:#8C3573; --pd:#561B46; --bg:#FBF1F8; }
+body:has(.pg-account) { --p:#3D55B8; --pd:#243478; --bg:#F0F3FD; }
+.block-container { max-width: 1240px; padding-top: 1.6rem; }
+[data-testid="stSidebar"] { background: var(--p); } [data-testid="stSidebar"] * { color: #fff; }
+.brand { font-size: 34px; } .brand span { color: #FFD25E !important; } .brand-sub { color: #fff !important; }
+[data-testid="stSidebar"] [role="radiogroup"] label { border-radius: 14px; }
+[data-testid="stSidebar"] [role="radiogroup"] label p { font-weight: 600; }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background: #fff; }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p { color: var(--pd); }
+.hero { min-height: 320px; padding: 0; border-radius: 32px; background: var(--p); flex-direction: row; justify-content: flex-start; align-items: stretch; }
+.hero.big { min-height: 440px; }
+.hero .art { position: absolute; inset: 0 0 0 38%; background-size: cover; background-position: 85% 60%; }
+.hero .slab { position: relative; width: 54%; padding: 40px 90px 40px 44px; display: flex; flex-direction: column; justify-content: center; background: var(--p); border-radius: 0 50% 50% 0 / 0 100% 100% 0; box-shadow: 14px 0 0 #FFD25E; }
+.hero .t { font-size: 58px; } .hero.big .t { font-size: 76px; } .hero .s { font-size: 17px; color: #fff; }
+.stats { background: none; border: 0; gap: 14px; }
+.stats > div { border: 0 !important; border-radius: 22px; padding: 20px 24px; background: #fff; }
+.stats .v { font-size: 27px; color: inherit; } .stats .l { color: inherit; font-weight: 600; }
+.stats > div:nth-child(1) { background: #FFD25E; color: #5A3A00; } .stats > div:nth-child(2) { background: #BFE8C6; color: #14502A; }
+.stats > div:nth-child(3) { background: #BDE4F7; color: #0A4A6B; } .stats > div:nth-child(4) { background: #FFC9B8; color: #7C1F0E; } .stats > div:nth-child(5) { background: #E9CBE2; color: #561B46; }
+.section-title { font-size: 36px; color: var(--pd); margin: 36px 0 16px; }
+.poster { height: 330px; border-radius: 26px; } .poster .n { font-size: 32px; }
+.ticket, .tcard, .pcard { border: 0; border-radius: 24px; }
+.ticket .pic { flex-basis: 34%; min-height: 190px; } .ticket .info { padding: 26px 28px; } .ticket .stub { background: #FFD25E; border-left: 3px dashed #fff; padding: 26px 24px; }
+.stApp .stub small, .stApp .stub b { color: #5A3A00; }
+.dest { font-size: 36px; color: var(--pd); } .tcard .pic { height: 210px; }
+.phead { border-radius: 26px; min-height: 170px; } .phead .pn { font-size: 46px; } .photo { height: 200px; }
+.stApp button[kind^="primary"], .stApp button[kind^="secondary"] { border-radius: 14px; }
+.stApp button[kind^="primary"] { background: var(--p); border-color: var(--p); }
+.stApp button[kind^="secondary"] { border: 2px solid var(--p); } .stApp button[kind^="secondary"], .stApp button[kind^="secondary"] p { color: var(--pd); }
+.st-key-qa2 button { background: #FFD25E !important; border-color: #FFD25E !important; } .st-key-qa3 button { background: #BDE4F7 !important; border-color: #BDE4F7 !important; }
+[class*="st-key-pack_group"], [data-testid="stForm"], [data-testid="stExpander"] details { border: 0; border-radius: 22px; }
+.stats .l { white-space: nowrap; }
+[class*="st-key-qa"] button[kind^="secondary"] p { color: inherit; }
+[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: rgba(255,255,255,.16); }
+.stApp [data-baseweb="select"] > div, .stApp [data-baseweb="select"] div, .stApp [data-testid="stTimeInput"] > div:not([data-testid="stWidgetLabel"]) div, .stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"], .stApp [data-baseweb="textarea"], .stApp input, .stApp textarea { background-color: #fff; }
+.stApp [data-testid="stNumberInputContainer"] button { background: #fff; }
+.stApp [data-baseweb="select"] > div, .stApp [data-baseweb="input"], .stApp [data-baseweb="textarea"], .stApp [data-testid="stNumberInputContainer"] { border: 1px solid #C9CFC9; }
+.stApp button[kind^="primary"]:hover { background: var(--pd); border-color: var(--pd); }
+.stApp button[kind^="secondary"]:hover { background: var(--bg); border-color: var(--pd); }
+.stats:has(> :nth-child(5)) > div { padding: 18px; flex-basis: 120px; } .stats:has(> :nth-child(5)) .v { font-size: 20px; }
+.st-key-qa2 button { color: #5A3A00 !important; } .st-key-qa3 button { color: #0A4A6B !important; }
+
 @media (max-width: 760px) {
-    .hero, .hero.big { min-height: 300px; padding: 26px 22px; justify-content: flex-start; background-position: 74% 100%; }
-    .hero { box-shadow: inset 0 190px 90px -40px rgba(10,44,48,.75); }
+    .hero, .hero.big { min-height: 0; flex-direction: column; border-radius: 24px; }
+    .hero .art { position: static; height: 170px; background-position: 80% 60%; }
+    .hero .slab { width: auto; padding: 24px 22px 26px; border-radius: 0; box-shadow: 0 -8px 0 #FFD25E; }
     .hero .t, .hero.big .t { font-size: 38px; }
+    .stats { gap: 10px; }
+    .stats > div { flex: 1 1 130px; padding: 14px; }
+    .stats .v, .stats:has(> :nth-child(5)) .v { font-size: 18px; white-space: normal; }
+    .section-title { font-size: 29px; }
+    [class*="st-key-qa"] button { min-height: 58px !important; }
     .ticket { flex-direction: column; }
     .ticket .pic { flex: 0 0 110px; min-height: 110px; }
-    .ticket .stub { flex: auto; border-left: 0; border-top: 2px dashed var(--vien); }
+    .ticket .stub { flex: auto; border-left: 0; border-top: 3px dashed #fff; }
     .phead { flex-direction: column; align-items: flex-start; }
     .stats > div + div { border-left: 0; }
 }
@@ -2654,13 +2712,15 @@ def show_html(markup):
                 unsafe_allow_html=True)
 
 
-def hero(scene, title, text, big=False):
-    shade = "linear-gradient(90deg, rgba(10,44,48,.9), rgba(10,44,48,.74) 32%, rgba(10,44,48,.3) 54%, transparent 74%)"
+def hero(scene, title, text, big=False, page="home"):
+    """Tranh bìa đầu trang. page chọn màu của cả trang, xem các dòng .pg-... trong APP_CSS."""
     show_html(f"""
-    <div class="hero{' big' if big else ''}"
-         style="background-image:{shade},url('{_scene_uri(SCENES[scene]())}')">
-        <div class="t">{title}</div>
-        <div class="s">{text}</div>
+    <div class="hero pg-{page}{' big' if big else ''}">
+        <div class="art" style="background-image:url('{_scene_uri(SCENES[scene]())}')"></div>
+        <div class="slab">
+            <div class="t">{title}</div>
+            <div class="s">{text}</div>
+        </div>
     </div>
     """)
 
@@ -2927,6 +2987,7 @@ def page_home(data):
     with c1:
         st.button(
             "➕ Tạo chuyến đi mới",
+            key="qa1",
             use_container_width=True,
             type="primary",
             on_click=go_to_trips
@@ -2935,6 +2996,7 @@ def page_home(data):
     with c2:
         st.button(
             "🔍 Khám phá địa điểm",
+            key="qa2",
             use_container_width=True,
             on_click=go_to_explore
         )
@@ -2942,6 +3004,7 @@ def page_home(data):
     with c3:
         st.button(
             "📅 Lập lịch trình",
+            key="qa3",
             use_container_width=True,
             on_click=go_to_schedule
         )
@@ -3482,7 +3545,7 @@ def page_explore(data):
     # ==================== HERO ====================
     hero("phoco", "Khám phá Việt Nam",
          "Tìm điểm tham quan, món ngon, khu vui chơi và nơi nghỉ dưỡng, "
-         "rồi thêm thẳng vào lịch trình.")
+         "rồi thêm thẳng vào lịch trình.", page="explore")
 
     if "explore_msg" in st.session_state:
         st.success(st.session_state.pop("explore_msg"))
@@ -3749,7 +3812,7 @@ def page_trips(data):
 
     # ==================== HERO ====================
     hero("nui", "Chuyến đi của tôi",
-         "Tạo mới, chỉnh sửa và theo dõi mọi hành trình tại một nơi.")
+         "Tạo mới, chỉnh sửa và theo dõi mọi hành trình tại một nơi.", page="trips")
     guest_notice()
 
     # ==================== STATS ====================
@@ -5991,7 +6054,7 @@ SCHEDULE_MODES = ["✍️ Tự thêm hoạt động", "✨ Gợi ý sẵn lịch
 def page_schedule(data):
     # ==================== HERO ====================
     hero("bien", "Lập lịch trình",
-         "Sắp xếp hoạt động, thời gian và địa điểm cho từng ngày.")
+         "Sắp xếp hoạt động, thời gian và địa điểm cho từng ngày.", page="schedule")
     guest_notice()
 
     if not data.get("trips"):
@@ -6649,7 +6712,7 @@ def _plain(text):
 
 
 def page_packing(data):
-    hero("nui", "Đồ mang đi", "Gợi ý sẵn theo thời tiết và điểm nổi tiếng ở nơi bạn đến. Thêm món của mình, xếp xong món nào thì đánh dấu món đó.")
+    hero("nui", "Đồ mang đi", "Gợi ý sẵn theo thời tiết và điểm nổi tiếng ở nơi bạn đến. Thêm món của mình, xếp xong món nào thì đánh dấu món đó.", page="packing")
     guest_notice()
     if not data.get("trips"):
         st.info("Chưa có chuyến đi. Bạn tạo chuyến đi trước, ứng dụng sẽ gợi ý đồ cần mang.")
@@ -7561,7 +7624,7 @@ def page_passport(data):
     passport = load_passport()
     stamps = {p: d for p, d in passport["stamps"].items() if p in DESTINATIONS}
     memories = passport["memories"]
-    hero("lang", "Hộ chiếu Việt Nam", "Đi tới đâu, đóng dấu tới đó. Mỗi tỉnh, thành có một con dấu của riêng mình.")
+    hero("lang", "Hộ chiếu Việt Nam", "Đi tới đâu, đóng dấu tới đó. Mỗi tỉnh, thành có một con dấu của riêng mình.", page="passport")
     guest_notice("con dấu, ảnh, video và kỷ niệm")
 
     done = len(stamps)
@@ -7704,7 +7767,7 @@ def _backup_box():
 def page_account():
     user = current_user()
     hero("cau", "Tài khoản", f"Xin chào {html.escape(user['name'])}. Dữ liệu của bạn được lưu trong tài khoản này."
-         if user else "Đăng ký một lần, lần sau vào lại vẫn còn chuyến đi và kỷ niệm của mình.")
+         if user else "Đăng ký một lần, lần sau vào lại vẫn còn chuyến đi và kỷ niệm của mình.", page="account")
     if st.session_state.get("new_recovery"):
         st.success("Xong rồi! Đây là mã khôi phục của bạn, chỉ hiện một lần này. "
                    "Hãy chụp lại hoặc chép ra giấy, vì quên mật khẩu mà không có mã thì không lấy lại được tài khoản.")
