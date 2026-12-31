@@ -2706,6 +2706,108 @@ body:has(.pg-account) { --p:#3D55B8; --pd:#243478; --bg:#F0F3FD; }
 """
 
 
+# ==================== HÌNH TRANG TRÍ NHỎ ====================
+# Vẽ kiểu nhãn dán vali, khung 100 x 100
+ICONS = {
+    "vali": '<path d="M37 27v-9q0-5 5-5h16q5 0 5 5v9" fill="none" stroke="#6B3A1E" stroke-width="6"/><rect x="13" y="27" width="74" height="54" rx="9" fill="#D9793A"/><path d="M27 27h9v54h-9zM64 27h9v54h-9z" fill="#8A4A24"/><rect x="25" y="46" width="13" height="10" rx="2" fill="#FFD25E"/><rect x="62" y="46" width="13" height="10" rx="2" fill="#FFD25E"/><circle cx="50" cy="60" r="9" fill="#BDE4F7"/><path d="M50 53l2 5 5 .5-4 3.500 1.500 5-4.500-3-4.500 3 1.500-5-4-3.500 5-.5z" fill="#D23B25"/><path d="M22 81h10v6H22zM68 81h10v6H68z" fill="#3A2418"/>',
+    "mayanh": '<path d="M34 28l6-11h20l6 11z" fill="#2B4A50"/><rect x="10" y="27" width="80" height="54" rx="10" fill="#2B4A50"/><path d="M10 43h80v22H10z" fill="#D9793A"/><circle cx="50" cy="54" r="22" fill="#F4F1E6"/><circle cx="50" cy="54" r="16" fill="#17353A"/><circle cx="50" cy="54" r="10" fill="#3F9FB8"/><circle cx="45" cy="49" r="4" fill="#fff"/><rect x="72" y="32" width="11" height="7" rx="2" fill="#FFD25E"/><rect x="17" y="21" width="13" height="7" rx="2" fill="#D23B25"/>',
+    "laban": '<circle cx="50" cy="54" r="37" fill="#E0A02F"/><circle cx="50" cy="54" r="29" fill="#FFF8E6"/><circle cx="50" cy="13" r="7" fill="none" stroke="#E0A02F" stroke-width="5"/><path d="M50 29v6M50 73v6M25 54h6M69 54h6" stroke="#6B4A08" stroke-width="3"/><path d="M65 37L56 59 44 49z" fill="#D23B25"/><path d="M35 71l9-22 12 10z" fill="#1F6F6B"/><circle cx="50" cy="54" r="4" fill="#fff"/>',
+    "denlong": '<path d="M50 6v14M50 78v9" stroke="#6B3A1E" stroke-width="4"/><ellipse cx="50" cy="48" rx="35" ry="28" fill="#D23B25"/><ellipse cx="50" cy="48" rx="21" ry="28" fill="#E9573D"/><ellipse cx="50" cy="48" rx="8" ry="28" fill="#F58A5E"/><rect x="36" y="17" width="28" height="7" rx="3" fill="#FFD25E"/><rect x="36" y="72" width="28" height="7" rx="3" fill="#FFD25E"/><path d="M44 84h12l-2 13h-8z" fill="#E0A02F"/>',
+    "nonla": '<path d="M30 58q-8 26 8 34M70 58q8 26-8 34" fill="none" stroke="#D23B25" stroke-width="4"/><path d="M50 14L92 62q-42 17-84 0z" fill="#F1D390"/><path d="M50 14L31 67M50 14v55M50 14l19 53" stroke="#CDA254" stroke-width="2.500"/><path d="M27 41q23 8 46 0M17 52q33 12 66 0" fill="none" stroke="#CDA254" stroke-width="2.500"/>',
+    "maybay": '<g transform="rotate(38 50 50)"><path d="M50 5q8 7 8 22v11l34 21v10L58 60v18l11 9v7l-19-5-19 5v-7l11-9V60L8 69V59l34-21V27q0-15 8-22z" fill="#F7FBFC"/><path d="M50 5q8 7 8 22v3H42v-3q0-15 8-22z" fill="#3F9FB8"/><path d="M92 59v10l-14-4.500V50.500zM8 59v10l14-4.500V50.500z" fill="#D23B25"/><path d="M50 72v17" stroke="#D23B25" stroke-width="5"/></g>',
+    "balo": '<path d="M36 22q0-13 14-13t14 13" fill="none" stroke="#17504A" stroke-width="6"/><rect x="10" y="48" width="14" height="32" rx="6" fill="#17504A"/><rect x="76" y="48" width="14" height="32" rx="6" fill="#17504A"/><rect x="20" y="19" width="60" height="70" rx="18" fill="#2FA08F"/><path d="M20 46h60v7H20z" fill="#17504A"/><rect x="29" y="58" width="42" height="25" rx="6" fill="#FFD25E"/><path d="M29 67h42" stroke="#B07A10" stroke-width="3"/><rect x="45" y="42" width="10" height="16" rx="3" fill="#D23B25"/>',
+    "ve": '<g transform="rotate(-10 50 50)"><path d="M6 30h88v13a7 7 0 0 0 0 14v13H6V57a7 7 0 0 0 0-14z" fill="#FFD25E"/><path d="M68 31v38" stroke="#fff" stroke-width="3" stroke-dasharray="4 4"/><path d="M15 39h34M15 47h24" stroke="#8E5A00" stroke-width="4"/><path d="M15 61q18-9 40-6" fill="none" stroke="#D23B25" stroke-width="3" stroke-dasharray="4 3"/><circle cx="57" cy="55" r="4" fill="#D23B25"/><path d="M76 41h10M76 50h10M76 59h10" stroke="#8E5A00" stroke-width="4"/></g>',
+    "hochieu": '<g transform="rotate(8 50 50)"><rect x="20" y="9" width="60" height="82" rx="7" fill="#1E6E4E"/><path d="M27 9h4v82h-4z" fill="#14503A"/><circle cx="54" cy="42" r="18" fill="none" stroke="#FFD25E" stroke-width="3.500"/><path d="M54 29l3.500 9 9.500.5-7.500 6 2.500 9-8-5-8 5 2.500-9-7.500-6 9.500-.5z" fill="#FFD25E"/><path d="M40 71h28M45 79h18" stroke="#FFD25E" stroke-width="4"/></g>',
+    "bando": '<path d="M8 24l28-10 28 10 28-10v62L64 86 36 76 8 86z" fill="#CFE8C4"/><path d="M36 14l28 10v62L36 76z" fill="#A9D6B4"/><path d="M8 66q20-12 30 0t26 2 28-10v18L64 86 36 76 8 86z" fill="#7CC4DC"/><path d="M20 56q12-20 26-12t20 2" fill="none" stroke="#D23B25" stroke-width="3.500" stroke-dasharray="6 5"/><path d="M70 18q14 0 14 13 0 9-14 23-14-14-14-23 0-13 14-13z" fill="#D23B25"/><circle cx="70" cy="31" r="5" fill="#fff"/>',
+    "dua": '<path d="M12 86q38-20 76 0z" fill="#F2CF86"/><path d="M50 78q-4-24 6-45" fill="none" stroke="#7A4A28" stroke-width="7"/><path d="M56 33Q38 12 18 27q20-2 38 6zM56 33Q30 27 23 50q13-14 33-17zM56 33Q62 8 86 18q-18 2-30 15zM56 33q26-4 32 19-13-15-32-19zM56 33q-6-19-22-25 21-2 22 25z" fill="#2F8542"/><circle cx="52" cy="38" r="4.500" fill="#8A4A24"/><circle cx="61" cy="39" r="4.500" fill="#8A4A24"/>',
+    "thuyen": '<path d="M48 12q30 18 30 48H48z" fill="#D23B25"/><path d="M44 22Q20 38 18 60h26z" fill="#E9573D"/><path d="M52 30q14 8 20 20M52 44q12 4 17 12M40 36q-10 7-15 18" fill="none" stroke="#8E1F10" stroke-width="2.500"/><path d="M46 8v58" stroke="#6B3A1E" stroke-width="4"/><path d="M10 65h80q-7 18-20 18H30Q17 83 10 65z" fill="#8A4A24"/><path d="M4 88q12-8 23 0t23 0 23 0 23 0" fill="none" stroke="#3F9FB8" stroke-width="5"/>',
+    "tien": '<rect x="8" y="34" width="70" height="40" rx="5" fill="#2F8542"/><rect x="16" y="24" width="70" height="40" rx="5" fill="#7CCB8B"/><circle cx="51" cy="44" r="11" fill="#E9F8EA"/><path d="M24 32h6M72 56h6" stroke="#2F8542" stroke-width="4"/><circle cx="76" cy="73" r="15" fill="#FFD25E"/><circle cx="76" cy="73" r="9" fill="none" stroke="#B07A10" stroke-width="3"/>',
+    "nguoi": '<circle cx="33" cy="42" r="12" fill="#F2C39A"/><circle cx="68" cy="42" r="12" fill="#F2C39A"/><path d="M10 86q0-30 23-30t23 30z" fill="#D23B25"/><path d="M45 86q0-30 23-30t23 30z" fill="#1F6F6B"/><path d="M33 18L54 38q-21 7-42 0z" fill="#F1D390"/><path d="M55 39q1-15 13-15t13 15z" fill="#0E7FB3"/><path d="M52 39h22" stroke="#0A4A6B" stroke-width="4"/>',
+    "lich": '<rect x="13" y="18" width="74" height="68" rx="9" fill="#fff"/><path d="M13 40V27q0-9 9-9h56q9 0 9 9v13z" fill="#D23B25"/><path d="M32 10v16M68 10v16" stroke="#17353A" stroke-width="6"/><path d="M24 50h10v9H24zM45 50h10v9H45zM66 50h10v9H66zM24 67h10v9H24z" fill="#BDE4F7"/><path d="M47 71l7 7 16-15" fill="none" stroke="#2F8542" stroke-width="6"/>',
+    "nang": '<circle cx="40" cy="40" r="17" fill="#FFC23D"/><path d="M40 9v9M40 62v9M9 40h9M62 40h9M18 18l6 6M62 18l-6 6M18 62l6-6" stroke="#FFC23D" stroke-width="5"/><path d="M36 80a14 14 0 0 1 3-27 19 19 0 0 1 36 2 13 13 0 0 1 3 25z" fill="#EAF5FA"/><path d="M36 80a14 14 0 0 1-9-6q30 4 58-3a13 13 0 0 1-7 9z" fill="#BDD9E6"/>',
+}
+# Tên mục hoặc ô số liệu -> hình; mục nào không có ở đây thì không có hình
+ICON_FOR = {
+    "Chuyến đi gần đây": "vali", "Gợi ý điểm đến": "thuyen", "Tạo chuyến đi mới": "maybay",
+    "Chuyến đi đã lưu": "ve", "Vé từ chỗ bạn đến nơi chơi": "maybay", "Gợi ý sẵn lịch trình": "laban", "Lịch gợi ý": "laban",
+    "Thời tiết những ngày đi": "nang", "Quản lý chi phí chuyến đi": "tien", "Xuất lịch trình": "ve",
+    "Thêm hoạt động mới": "dua", "Bản đồ chuyến đi": "bando", "Lịch trình chi tiết": "lich",
+    "Thêm món của bạn": "nonla", "Danh sách đồ": "vali", "Video kỷ niệm": "mayanh",
+    "Chuyến đã đi, chưa đóng dấu": "ve", "Sổ con dấu": "hochieu", "Kỷ niệm": "mayanh", "Sao lưu": "vali",
+    "Chuyến đi": "vali", "Hoạt động đã lên lịch": "lich", "Thành viên": "nguoi", "Tổng ngân sách": "tien",
+    "Tỉnh/thành": "bando", "Địa điểm": "thuyen", "Kết quả phù hợp": "laban", "Sắp tới": "maybay",
+    "Số ngày": "nang", "Hoạt động": "dua", "Ngày đã lên lịch": "lich", "Đã xếp": "balo", "Nhiệt độ": "nang",
+    "Đã đi được": "bando", "Danh hiệu": "nonla",
+}
+# Nhãn dán trên tranh bìa của từng trang: (hình to, hai hình nhỏ)
+HERO_STICKERS = {
+    "home": ("vali", "nonla", "maybay"), "explore": ("mayanh", "denlong", "laban"), "trips": ("ve", "vali", "maybay"),
+    "schedule": ("bando", "lich", "dua"), "packing": ("balo", "nonla", "mayanh"),
+    "passport": ("hochieu", "maybay", "laban"), "account": ("nonla", "thuyen", "ve"),
+}
+
+
+def _svg_uri(svg):
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+def _icon_uri(name, sticker=False):
+    """sticker=True thì có viền trắng quanh hình như nhãn dán."""
+    body = ICONS[name]
+    if sticker:
+        body = ('<defs><filter id="v" x="-20%" y="-20%" width="140%" height="140%"><feMorphology in="SourceAlpha" operator="dilate" radius="4.5"/>'
+                '<feGaussianBlur stdDeviation=".7"/><feComponentTransfer><feFuncA type="linear" slope="4"/></feComponentTransfer>'
+                '<feColorMatrix values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>'
+                f'<g filter="url(#v)">{body}</g>')
+    return _svg_uri(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 -8 116 116" width="232" height="232">{body}</svg>')
+
+
+@st.cache_data
+def icon_css():
+    route = _svg_uri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 300" width="520" height="300"><path d="M10 285C90 150 190 300 270 200S330 40 500 40" fill="none" stroke="#fff" stroke-opacity=".5" stroke-width="4" stroke-dasharray="2 13" stroke-linecap="round"/><circle cx="12" cy="284" r="8" fill="#FFD25E"/></svg>')
+    luggage = _svg_uri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 250" width="300" height="250">'
+                       '<path d="M20 70q60-60 130-20t120-30" fill="none" stroke="#fff" stroke-opacity=".6" stroke-width="3" stroke-dasharray="2 10" stroke-linecap="round"/>'
+                       '<path d="M0 232q75-26 150-10t150-8v36H0z" fill="#fff" fill-opacity=".16"/>'
+                       + "".join(f'<g transform="translate({x} {y}) scale({k})">{ICONS[i]}</g>' for i, x, y, k in
+                                 (("maybay", 238, -4, .5), ("vali", 88, 106, 1.32), ("nonla", 108, 50, .9), ("dua", 6, 118, 1.2), ("mayanh", 212, 160, .74)))
+                       + "</svg>")
+    # Họa tiết mờ hai bên trang
+    tile = _svg_uri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 420" width="420" height="420"><g fill="none" stroke="#17353A" stroke-opacity=".055" stroke-width="3" stroke-linecap="round">'
+                    '<path d="M20 120q70-90 150-30t130-40" stroke-dasharray="2 11"/><path d="M312 34l30 8-24 20-1-14z" stroke-linejoin="round"/>'
+                    '<circle cx="80" cy="270" r="30"/><path d="M92 256l-8 20-16 8 8-20z"/><path d="M80 232v8M80 300v8M42 270h8M110 270h8"/>'
+                    '<path d="M240 330l28-52 28 52zM276 330l22-38 26 38z" stroke-linejoin="round"/><path d="M200 350q12-10 24 0t24 0 24 0 24 0 24 0"/>'
+                    '<path d="M330 180q18 0 18 17 0 12-18 30-18-18-18-30 0-17 18-17z"/><circle cx="330" cy="197" r="6"/></g></svg>')
+    return ("<style>" + "".join(f".hinh-{n}{{background-image:url('{_icon_uri(n)}')}}.dan-{n}{{background-image:url('{_icon_uri(n, True)}')}}" for n in ICONS)
+            + f".hero .slab{{background-image:url('{route}');background-repeat:no-repeat;background-position:calc(100% - 4px) 12px;background-size:190px}}"
+            + f"[data-testid=\"stSidebar\"]{{background-image:url('{luggage}');background-repeat:no-repeat;background-position:50% calc(100% - 10px);background-size:88%}}"
+            + f".stApp{{background-image:url('{tile}')}}"
+            + ICON_RULES + "</style>")
+
+
+ICON_RULES = """
+.hinh, .dan { background-size: contain; background-repeat: no-repeat; background-position: 50% 50%; }
+.dan { position: absolute; z-index: 2; filter: drop-shadow(0 4px 6px rgba(0,0,0,.28)); }
+.dan.a { width: 122px; height: 122px; left: 47.500%; bottom: 16px; transform: rotate(-9deg); }
+.dan.b { width: 74px; height: 74px; right: 26px; bottom: 20px; transform: rotate(10deg); }
+.dan.c { width: 70px; height: 70px; left: 49.500%; top: 20px; transform: rotate(8deg); }
+.big .dan.a { width: 158px; height: 158px; } .big .dan.b { width: 96px; height: 96px; } .big .dan.c { width: 88px; height: 88px; }
+.section-title { display: flex; align-items: center; gap: 12px; }
+.section-title .hinh { width: 54px; height: 54px; flex: 0 0 54px; filter: drop-shadow(0 2px 4px rgba(0,0,0,.25)); }
+.stats > div { position: relative; }
+.stats .hinh { position: absolute; right: 10px; top: 8px; width: 40px; height: 40px; }
+.stats:has(> :nth-child(5)) .hinh { display: none; }
+@media (max-height: 760px) { [data-testid="stSidebar"] { background-image: none !important; } }
+@media (max-width: 760px) {
+    .dan.a, .big .dan.a { width: 84px; height: 84px; left: auto; right: 14px; bottom: auto; top: 100px; }
+    .dan.b, .big .dan.b { width: 50px; height: 50px; right: auto; left: 16px; bottom: auto; top: 104px; }
+    .dan.c, .big .dan.c { width: 46px; height: 46px; left: 16px; top: 16px; }
+    .section-title .hinh { width: 44px; height: 44px; flex-basis: 44px; }
+    .stats .hinh { display: none; }
+    .hero .slab { background-image: none !important; }
+}
+"""
+
+
 def show_html(markup):
     """Hiển thị HTML; gộp thành một dòng để Markdown không hiểu nhầm là code."""
     st.markdown(" ".join(line.strip() for line in markup.splitlines()),
@@ -2714,6 +2816,7 @@ def show_html(markup):
 
 def hero(scene, title, text, big=False, page="home"):
     """Tranh bìa đầu trang. page chọn màu của cả trang, xem các dòng .pg-... trong APP_CSS."""
+    stickers = "".join(f'<div class="dan {spot} dan-{name}"></div>' for spot, name in zip("abc", HERO_STICKERS[page]))
     show_html(f"""
     <div class="hero pg-{page}{' big' if big else ''}">
         <div class="art" style="background-image:url('{_scene_uri(SCENES[scene]())}')"></div>
@@ -2721,18 +2824,23 @@ def hero(scene, title, text, big=False, page="home"):
             <div class="t">{title}</div>
             <div class="s">{text}</div>
         </div>
+        {stickers}
     </div>
     """)
 
 
+def small_icon(label, kind="hinh"):
+    return f'<span class="hinh {kind}-{ICON_FOR[label]}"></span>' if label in ICON_FOR else ""
+
+
 def stats_strip(stats):
     show_html('<div class="stats">' + "".join(
-        f'<div><div class="l">{label}</div><div class="v">{value}</div></div>'
+        f'<div><div class="l">{label}</div><div class="v">{value}</div>{small_icon(label)}</div>'
         for label, value in stats) + "</div>")
 
 
 def section_title(text):
-    show_html(f'<div class="section-title">{text}</div>')
+    show_html(f'<div class="section-title">{small_icon(text, "dan")}<span>{text}</span></div>')
 
 
 @st.cache_data
@@ -7832,7 +7940,7 @@ except StorageError as error:
     st.stop()
 
 # Giao diện điều hướng
-st.markdown(APP_CSS + scene_css(), unsafe_allow_html=True)
+st.markdown(APP_CSS + scene_css() + icon_css(), unsafe_allow_html=True)
 st.sidebar.markdown(
     '<div class="brand">Travel <span>Planner</span></div>'
     '<div class="brand-sub">Sổ tay du lịch Việt Nam</div>',
